@@ -4245,6 +4245,21 @@ class Distillation(BaseModel):
           "stored once in device memory."
       ),
   )
+  distill_save_trainable_params_only: bool = Field(
+      False,
+      description=(
+          "If True, distillation checkpoints contain only the student params matching student_params_to_update "
+          "(plus optimizer state unless distill_skip_optimizer_checkpoint), and restore loads them onto the "
+          "student initialized from load_parameters_path."
+      ),
+  )
+  distill_skip_optimizer_checkpoint: bool = Field(
+      False,
+      description=(
+          "If True, distillation checkpoints do not contain the optimizer state. On resume the optimizer starts "
+          "fresh, with its step counters set to the restored step so the learning-rate schedule continues."
+      ),
+  )
   distill_lm_head_chunks: PositiveInt = Field(
       8,
       description=(
@@ -4281,6 +4296,49 @@ class Distillation(BaseModel):
           "Weight w of the reverse KL(student || teacher) in the soft distillation loss "
           "(1 - w) * KL(teacher || student) + w * KL(student || teacher). 0.0 (default) is the forward KL. "
           "Requires online distillation (offline_data_dir unset)."
+      ),
+  )
+  distill_offline_grpo_advantages_path: str = Field(
+      "",
+      description=(
+          "If set, path to a .npy vector with one advantage per training sequence (in input pipeline order). "
+          "Enables offline GRPO: the first len(advantages) // global_batch_size_to_load batches are cached with the "
+          "initial student's target log-probs and replayed, and the logit loss becomes the PPO-clip policy loss plus "
+          "distill_grpo_kl_weight times the teacher KL. Requires online distillation, packing=False, and "
+          "enable_data_shuffling=False."
+      ),
+  )
+  distill_grpo_clip_eps: float = Field(0.2, gt=0.0, description="PPO clip range of the offline GRPO policy loss.")
+  distill_grpo_kl_weight: NonNegativeFloat = Field(
+      0.25, description="Weight of the teacher KL anchor (soft loss) added to the offline GRPO policy loss."
+  )
+  distill_grpo_pos_only_kl: bool = Field(
+      True,
+      description=(
+          "When offline GRPO is active, apply the teacher KL anchor only to positive-advantage tokens "
+          "(advantages > 0) and normalize soft_loss_mean by the positive KL token count."
+      ),
+  )
+  distill_grpo_seq_norm: bool = Field(
+      True,
+      description=(
+          "When offline GRPO is active, normalize the PPO policy loss per sequence (inverse to effective sequence "
+          "length across active sequences) and restrict negative-advantage penalties to non-stop tokens within the "
+          "last distill_grpo_neg_tail_tokens valid tokens."
+      ),
+  )
+  distill_grpo_neg_tail_tokens: PositiveInt = Field(
+      128,
+      description=(
+          "Trailing valid-token window length on negative-advantage trajectories when distill_grpo_seq_norm=True "
+          "(non-stop tokens within this trailing window are penalized)."
+      ),
+  )
+  distill_grpo_stop_token_ids: list[int] = Field(
+      default_factory=list,
+      description=(
+          "Token IDs excluded from negative-advantage tail penalties when distill_grpo_seq_norm=True "
+          "(empty by default; e.g. set [1, 106] for Gemma EOS/turn stop tokens)."
       ),
   )
   distill_kl_early_stop_enable: bool = Field(
@@ -4363,14 +4421,18 @@ class Distillation(BaseModel):
     """Validates distillation options across both `MaxTextConfig` and `RLConfig`."""
     if self.distill_reverse_kl_weight > 0.0 and self.offline_data_dir:
       raise ValueError("distill_reverse_kl_weight > 0 requires online distillation (offline_data_dir unset).")
+    student_overrides = self.student_overrides or {}
     if self.distill_share_frozen_teacher_weights:
-      student_overrides = self.student_overrides or {}
       if not (self.student_params_to_update or student_overrides.get("student_params_to_update")):
         raise ValueError(
             "distill_share_frozen_teacher_weights requires student_params_to_update (only frozen params are shared)."
         )
       if self.offline_data_dir:
         raise ValueError("distill_share_frozen_teacher_weights requires online distillation (offline_data_dir unset).")
+    if self.distill_save_trainable_params_only and not (
+        self.student_params_to_update or student_overrides.get("student_params_to_update")
+    ):
+      raise ValueError("distill_save_trainable_params_only requires student_params_to_update.")
     return self
 
 
@@ -6402,6 +6464,36 @@ def _validate_distill_remat_and_features(config: "MaxTextConfig | RLConfig") -> 
     for idx in config.distill_layer_indices:
       if idx < 0 or (not has_deferred_layer_override and idx >= config.num_decoder_layers):
         raise ValueError(f"distill_layer_indices entry {idx} is out of range for {config.num_decoder_layers} layers.")
+
+
+def _validate_offline_grpo(config: "MaxTextConfig | RLConfig") -> None:
+  """Validates offline GRPO distillation options across MaxTextConfig and RLConfig."""
+  if not config.distill_offline_grpo_advantages_path:
+    return
+  if config.offline_data_dir:
+    raise ValueError("distill_offline_grpo_advantages_path requires online distillation (offline_data_dir unset).")
+  student_overrides = getattr(config, "student_overrides", None) or {}
+  effective_packing = student_overrides.get("packing", config.packing)
+  if effective_packing:
+    raise ValueError("distill_offline_grpo_advantages_path requires packing=False.")
+  effective_shuffling = student_overrides.get("enable_data_shuffling", config.enable_data_shuffling)
+  if effective_shuffling:
+    raise ValueError(
+        "distill_offline_grpo_advantages_path requires enable_data_shuffling=False so input sequences stay aligned "
+        "with the advantages vector."
+    )
+  if config.num_experts > 1 and not config.float32_gate_logits:
+    if config.quantization and config.use_qwix_quantization and config.quantize_router_proj:
+      raise ValueError(
+          "Offline GRPO with MoE requires float32_gate_logits=True, which is incompatible with "
+          "quantize_router_proj=True. Set quantize_router_proj=False."
+      )
+    # Offline GRPO caches step-0 log-probs in a separately compiled forward. With bf16 router logits, tiny numeric
+    # differences between that program and the train step can flip top-k expert choices on near-tied tokens.
+    max_logging.warning(
+        "Offline GRPO with MoE: enabling float32_gate_logits so cached old_logprobs match the train step."
+    )
+    config.float32_gate_logits = True
 
 
 def _validate_distill_fused_lm_head(config: "MaxTextConfig | RLConfig") -> None:
@@ -8473,6 +8565,7 @@ class MaxTextConfig(
     validate_and_set_hlo_dump_defaults()
 
     _validate_adam_pax_low_memory_options(self)
+    _validate_offline_grpo(self)
 
     # Validate distillation schedule parameters
     if self.distill_alpha_end is not None and not 0.0 <= self.distill_alpha_end <= 1.0:
@@ -11219,6 +11312,7 @@ class RLConfig(
     self.num_decoder_layers = int((2**layer_scale) * self.base_num_decoder_layers)
     _validate_weight_sparsity(self)
     _validate_distill_remat_and_features(self)
+    _validate_offline_grpo(self)
     _validate_distill_fused_lm_head(self)
     MaxTextConfig._apply_dense_grad_reduce(self, require_rule=False)  # pylint: disable=protected-access
     MaxTextConfig._validate_moe_wo_fsdp_on_mlp(self, require_rule=False)  # pylint: disable=protected-access

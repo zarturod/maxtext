@@ -61,6 +61,7 @@ from maxtext.m3.models.qwen3_8_flash_next.block_sparse_attention import (
 TensorType = _qsa_bsa.TensorType
 get_heads_mesh_axes = _qsa_bsa.get_heads_mesh_axes
 pack_qsa_block_mask_32bit = _qsa_bsa.pack_qsa_block_mask_32bit
+from maxtext.m3.models.qwen3_8_flash_next.qwen3_8_config import Qwen3_8FlashNextConfig
 
 # =================================================================================================
 # Normalization layers and 4-stream gated residual (hyper-connection)
@@ -2594,6 +2595,12 @@ class Qwen3_8FlashNextModel(nnx.Module):
       sharding: Sharding | None = None,
       rngs: nnx.Rngs,
   ):
+    if isinstance(config, Qwen3_8FlashNextConfig):
+      raise NotImplementedError(
+          "Building Qwen3.8-Flash-Next from a `Qwen3_8FlashNextConfig` is not supported yet: its MoE executor reads "
+          "backend settings (`megablox`, `use_tokamax_gmm`, ...) that `ModelConfig` does not carry. Pass a "
+          "`pyconfig` config instead."
+      )
     self.config, self.mesh, self.quant_mode = config, mesh, quant_mode
     self.sharding = sharding or DefaultSharding()
     self.decoder = Qwen3_8Decoder(config, sharding=sharding, rngs=rngs)

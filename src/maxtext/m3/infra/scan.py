@@ -295,9 +295,15 @@ def apply_scan(model: nnx.Module, *, param_scan_axis: int) -> nnx.Module:
 
 
 def maybe_apply_scan(model: nnx.Module, config) -> nnx.Module:
-  """Scans the model's layers when `config.scan_layers` is set."""
+  """Scans the model's layers when `config.scan_layers` is set.
+
+  Raises for models whose class sets `supports_scan = False` (e.g. Qwen3-VL, whose DeepStack injects visual features
+  between individual decoder layers).
+  """
   if not config.scan_layers:
     return model
+  if not getattr(type(model), "supports_scan", True):
+    raise ValueError(f"m3 {type(model).__name__} does not support layer scanning. Set scan_layers=false.")
   return apply_scan(model, param_scan_axis=config.param_scan_axis)
 
 

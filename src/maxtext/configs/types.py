@@ -1503,6 +1503,13 @@ class SplashAttention(BaseModel):
   )
 
 
+def _reject_unless(setting: str, requirements: list[tuple[bool, str]]) -> None:
+  """Raises a ValueError naming every requirement of `setting` that is not met."""
+  unmet = [requirement for met, requirement in requirements if not met]
+  if unmet:
+    raise ValueError(f"{setting} requires: {'; '.join(unmet)}.")
+
+
 class MoEGeneral(BaseModel):
   """General configuration for Mixture of Experts (MoE) layers."""
 
@@ -2442,6 +2449,25 @@ class MoEGeneral(BaseModel):
       "across shard_map as a single operand (w1_kernel=None) instead of slicing into w0/w1 and re-concatenating "
       "inside gmm_up. Requires the MLP dim of wi to be unsharded (tensor parallelism = 1).",
   )
+  moe_gmm_fusion_mode: Literal["none", "swiglu_fwd", "swiglu_fwd_bwd", "full"] = Field(
+      "none",
+      description=(
+          "TPU Tokamax GMM v2 MoE fusion mode: 'none' (disabled), 'swiglu_fwd' (fuse SwiGLU into the prefused wi "
+          "forward GMM), 'swiglu_fwd_bwd' (also fuse dSwiGLU into the wo DLHS GMM via multi-output epilogue), or "
+          "'full' (also compute router-weight gradients from wo's input in ring_ragged_unsort_down_projection so "
+          "wo's output is never saved or recomputed in backward). Fused modes use symbolic_zeros=True custom VJPs "
+          "inside shard_map and require jax.jit."
+      ),
+  )
+
+  @classmethod
+  def _moe_gmm_fusion_mode_none(cls, v: Any) -> Any:
+    """pyconfig converts the string 'none' to None; map it back."""
+    if v is None or (isinstance(v, str) and v.lower() == "none"):
+      return "none"
+    return v
+
+  _validate_moe_gmm_fusion_mode_none = field_validator("moe_gmm_fusion_mode", mode="before")(_moe_gmm_fusion_mode_none)
   fuse_expert_scales: bool = Field(
       False,
       description="Whether to fuse the expert scaling factors into the expert weights. "
@@ -2486,12 +2512,7 @@ class MoEGeneral(BaseModel):
   # mlp_bias, remat_policy, the parallelism degrees, ...) directly: they run on the combined configs (MaxTextConfig
   # and RLConfig), which have all of them, so a renamed field fails loudly instead of passing the check.
 
-  @staticmethod
-  def _reject_unless(setting: str, requirements: list[tuple[bool, str]]) -> None:
-    """Raises a ValueError naming every requirement of `setting` that is not met."""
-    unmet = [requirement for met, requirement in requirements if not met]
-    if unmet:
-      raise ValueError(f"{setting} requires: {'; '.join(unmet)}.")
+  _reject_unless = staticmethod(_reject_unless)
 
   def _ring_of_experts_ragged_sort_requirements(self) -> list[tuple[bool, str]]:
     """What the MoE layer needs to run the ring-of-experts ragged sort."""
@@ -2543,6 +2564,30 @@ class MoEKernels(BaseModel):
   )
   wi_tile_fwd_embed_dim: int = Field(1024, description="forward pass tiling dimension for embedding in GMM for wi.")
   wi_tile_fwd_mlp_dim: int = Field(1024, description="forward pass tiling dimension for MLP in GMM for wi.")
+  wi_tile_fwd_rhs_buffer_count: int = Field(
+      0,
+      description=(
+          "VMEM pipeline buffer count for RHS weights in the Tokamax GMM v2 wi forward kernel. "
+          "0 leaves the default dispatch route and kernel buffer count (3) untouched. Any value >= 2 "
+          "(including 3) routes wi forward through upstream Tokamax gmm_v2 with that explicit "
+          "TileSizes.rhs_buffer_count (e.g., 2 for double-buffering so full-width wi_tile_fwd_mlp_dim fits in VMEM). "
+          "Requires non-GPU hardware, sparse_matmul=True, use_tokamax_gmm=True, use_gmm_v2=True, "
+          "use_gmm_v2_heuristic_tiling=False, num_moe_emb_chunks=0, and moe_use_fused_gmm3d=False."
+      ),
+  )
+  moe_transpose_wo_drhs: bool = Field(
+      False,
+      description=(
+          "Emit dW_o^T [E_local, emb, mlp] directly from upstream Tokamax tgmm_v2(..., transpose_out=True) "
+          "in the RoutedMoE down-projection backward pass so FSDP reduce-scatter runs along axis 1 (emb) "
+          "without a full-size pre-scatter HBM transpose copy, then swaps axes (1, 2) only on the 1/FSDP shard. "
+          "Activates when the per-FSDP-shard embed size is sublane-aligned (multiple of 16 for bf16/fp16, "
+          "8 for fp32) and falls back to the default FSDP reduce-scatter path otherwise. Requires non-GPU hardware, "
+          "sparse_matmul=True, use_tokamax_gmm=True, use_gmm_v2=True, use_gmm_v2_heuristic_tiling=False, "
+          "use_qwix_quantization=True when quantization is enabled, quantization != 'serve_fp8_weight', "
+          "and standard 3D wo sharding without QWAG on embed_moe."
+      ),
+  )
   eval_wi_tile_fwd_batch_seq: int = Field(
       512,
       description="evaluation forward pass tiling dimension for batch/sequence in GMM for wi.",
@@ -2625,6 +2670,80 @@ class MoEKernels(BaseModel):
       False,
       description="Whether to use the heuristic tiling from Tokamax GMM v2, when use_gmm_v2=true.",
   )
+
+  @model_validator(mode="after")
+  def validate_wi_tile_fwd_rhs_buffer_count(self) -> "MoEKernels":
+    """Validates wi_tile_fwd_rhs_buffer_count range and GMM v2 prerequisites."""
+    buf = self.wi_tile_fwd_rhs_buffer_count
+    if buf < 0 or buf == 1:
+      raise ValueError(f"wi_tile_fwd_rhs_buffer_count must be 0 (kernel default) or >= 2, got {buf}.")
+    if buf >= 2:
+      _reject_unless(
+          f"wi_tile_fwd_rhs_buffer_count={buf}",
+          [
+              (self.hardware not in ("gpu", "gpu_multiprocess"), "hardware not in ('gpu', 'gpu_multiprocess')"),
+              (self.sparse_matmul, "sparse_matmul=True"),
+              (self.use_tokamax_gmm, "use_tokamax_gmm=True"),
+              (self.use_gmm_v2, "use_gmm_v2=True"),
+              (not self.use_gmm_v2_heuristic_tiling, "use_gmm_v2_heuristic_tiling=False"),
+              (not self.use_te_grouped_gemm, "use_te_grouped_gemm=False"),
+              (not self.te_moe_block, "te_moe_block=False"),
+              (not self.moe_use_fused_gmm3d, "moe_use_fused_gmm3d=False"),
+              (not self.moe_gmm_v2_tail_chunks, "moe_gmm_v2_tail_chunks=False"),
+              (self.num_moe_emb_chunks == 0, "num_moe_emb_chunks=0"),
+              (not self.use_batch_split_schedule, "use_batch_split_schedule=False"),
+              (
+                  self.attention not in ("vllm_rpa", "vllm_batched_rpa"),
+                  "attention not in ('vllm_rpa', 'vllm_batched_rpa')",
+              ),
+          ],
+      )
+    return self
+
+  @model_validator(mode="after")
+  def validate_moe_transpose_wo_drhs(self) -> "MoEKernels":
+    """Validates moe_transpose_wo_drhs prerequisites (standard 3D wo on Tokamax GMM v2 without QWAG)."""
+    if self.moe_transpose_wo_drhs:
+      _reject_unless(
+          "moe_transpose_wo_drhs=True",
+          [
+              (self.hardware not in ("gpu", "gpu_multiprocess"), "hardware not in ('gpu', 'gpu_multiprocess')"),
+              (self.sparse_matmul, "sparse_matmul=True"),
+              (self.use_tokamax_gmm, "use_tokamax_gmm=True"),
+              (self.use_gmm_v2, "use_gmm_v2=True"),
+              (not self.use_gmm_v2_heuristic_tiling, "use_gmm_v2_heuristic_tiling=False"),
+              (not self.use_te_grouped_gemm, "use_te_grouped_gemm=False"),
+              (not self.te_moe_block, "te_moe_block=False"),
+              (not self.moe_wo_fsdp_on_mlp, "moe_wo_fsdp_on_mlp=False"),
+              (not self.shard_exp_on_fsdp, "shard_exp_on_fsdp=False"),
+              (not self.use_2d_fsdp_sharding, "use_2d_fsdp_sharding=False"),
+              (not self.moe_flat_fsdp_weights, "moe_flat_fsdp_weights=False"),
+              (not self.moe_accumulate_chunk_wgrad, "moe_accumulate_chunk_wgrad=False"),
+              (not self.moe_fsdp_use_two_stage_all_gather, "moe_fsdp_use_two_stage_all_gather=False"),
+              (not self.moe_use_fused_gmm3d, "moe_use_fused_gmm3d=False"),
+              (not self.prefetch_fsdp_weights, "prefetch_fsdp_weights=False"),
+              (not self.use_batch_split_schedule, "use_batch_split_schedule=False"),
+              (not self.fp8_moe, "fp8_moe=False"),
+              (self.expert_replicas_per_device == 0, "expert_replicas_per_device=0"),
+              (
+                  self.attention not in ("vllm_rpa", "vllm_batched_rpa"),
+                  "attention not in ('vllm_rpa', 'vllm_batched_rpa')",
+              ),
+              (
+                  not self.quantization or self.use_qwix_quantization,
+                  (
+                      "use_qwix_quantization=True when quantization is enabled"
+                      " (non-Qwix quantization builds a GMM rule without bwd_qtype)"
+                  ),
+              ),
+              (self.quantization != QuantizationType.SERVE_FP8_WEIGHT, "quantization != 'serve_fp8_weight'"),
+              (
+                  not (self.quantization and self.use_qwix_quantization and self.shard_embed_moe_on_fsdp),
+                  "no Qwix QWAG gather on embed_moe (disable shard_embed_moe_on_fsdp or Qwix quantization)",
+              ),
+          ],
+      )
+    return self
 
 
 class DeepSeekMoE(BaseModel):
@@ -6723,6 +6842,174 @@ def _validate_moe_unsliced_prefused_wi(config) -> None:
     raise ValueError(f"moe_unsliced_prefused_wi=True requires {', '.join(unmet)}.")
 
 
+# Keep in sync with Decoder.minimal_policy / Decoder.get_remat_policy in layers/nnx_decoders.py
+# and maxtext_utils.get_save_and_offload_names in utils/maxtext_utils.py.
+_REMAT_PRESET_MLP_NAMES: dict[str, tuple[str, ...]] = {
+    "minimal": ("mlpwi_0", "mlpwi_1", "mlpwi", "mlpwo"),
+    "minimal_with_context": ("mlpwi_0", "mlpwi_1", "mlpwi", "mlpwo"),
+    "minimal_flash": ("mlpwi_0", "mlpwi_1", "mlpwi", "mlpwo"),
+    "minimal_with_quantization": ("mlpwi_0", "mlpwi_1", "mlpwi", "mlpwo"),
+    "minimal_with_context_and_quantization": ("mlpwi_0", "mlpwi_1", "mlpwi", "mlpwo"),
+    "minimal_offloaded": ("mlpwi_0", "mlpwi_1", "mlpwi", "mlpwo"),
+    "save_dot_except_mlpwi": ("mlpwo",),
+}
+_MOE_UP_PROJECTION_REMAT_NAMES: tuple[str, ...] = ("mlpwi_0", "moe_mlpwi_0", "moe_mlpwi_1")
+_MOE_DOWN_PROJECTION_REMAT_NAMES: tuple[str, ...] = ("mlpwo", "moe_mlpwo")
+
+
+def _remat_keeps_moe_tensor_requirement(
+    config: Any,
+    tensor_label: str,
+    names: tuple[str, ...],
+) -> tuple[bool, str]:
+  """Returns `(ok, requirement_msg)` ensuring remat does not save/offload any tensor in `names`."""
+  remat_policy = config.remat_policy
+  if remat_policy == "custom":
+    kept = (set(config.tensors_on_device or ()) | set(config.tensors_to_offload or ())) & set(names)
+    if kept:
+      kept_str = ", ".join(sorted(kept))
+      return (
+          False,
+          f"custom remat must not save or offload MoE {tensor_label} ({kept_str} must be 'remat')",
+      )
+    return True, f"remat_policy not saving MoE {tensor_label}"
+  if remat_policy in _REMAT_PRESET_MLP_NAMES:
+    kept = set(_REMAT_PRESET_MLP_NAMES[remat_policy]) & set(names)
+    if kept:
+      kept_str = ", ".join(sorted(kept))
+      return (
+          False,
+          f"remat_policy={remat_policy!r} saves/offloads MoE {tensor_label} ({kept_str}); "
+          "use 'full', 'save_dot_except_mlp', or 'custom' with those targets set to 'remat'",
+      )
+  return True, f"remat_policy not saving MoE {tensor_label}"
+
+
+def _expert_mlp_dim_shards(config: Any, rules: Any = None) -> int | None:
+  """Returns total mesh shard count along `mlp_moe`, or None if any mapped axis uses `-1` auto-fill."""
+  mesh_axes = tuple(config.mesh_axes or ())
+  ici = tuple(config.ici_parallelism or ())
+  dcn = tuple(config.dcn_parallelism or ())
+  axis_to_idx = {ax: i for i, ax in enumerate(mesh_axes)}
+  active_rules = config.logical_axis_rules if rules is None else rules
+  shards = 1
+  for ax in axes_for_logical(active_rules, "mlp_moe"):
+    idx = axis_to_idx.get(ax)
+    if idx is None:
+      continue
+    ici_val = int(ici[idx]) if idx < len(ici) else 1
+    dcn_val = int(dcn[idx]) if idx < len(dcn) else 1
+    if ici_val < 0 or dcn_val < 0:
+      return None
+    shards *= ici_val * dcn_val
+  return shards
+
+
+def _validate_moe_gmm_fusion_mode(config: Any) -> None:
+  """Validates `moe_gmm_fusion_mode` prerequisites across MaxTextConfig and RLConfig."""
+  mode = config.moe_gmm_fusion_mode
+  if mode == "none":
+    return
+  effective_mlp = (
+      config.padded_base_moe_mlp_dim if config.padded_base_moe_mlp_dim is not None else config.moe_mlp_dim
+  ) or 0
+  mlp_shards = _expert_mlp_dim_shards(config)
+  requirements: list[tuple[bool, str]] = [
+      (
+          config.hardware not in ("gpu", "gpu_multiprocess"),
+          "hardware not in ('gpu', 'gpu_multiprocess') (TPU Tokamax GMM v2 only)",
+      ),
+      (config.prefuse_moe_weights, "prefuse_moe_weights=True"),
+      (config.moe_unsliced_prefused_wi, "moe_unsliced_prefused_wi=True"),
+      (config.sparse_matmul, "sparse_matmul=True"),
+      (config.use_tokamax_gmm, "use_tokamax_gmm=True"),
+      (config.use_gmm_v2, "use_gmm_v2=True"),
+      (not config.use_gmm_v2_heuristic_tiling, "use_gmm_v2_heuristic_tiling=False"),
+      (not config.use_te_grouped_gemm, "use_te_grouped_gemm=False"),
+      (not config.te_moe_block, "te_moe_block=False"),
+      (not config.mlp_bias, "mlp_bias=False"),
+      (config.num_moe_emb_chunks == 0, "num_moe_emb_chunks=0"),
+      (
+          not config.quantization and not config.use_qwix_quantization,
+          "unquantized MoE (quantization='' and use_qwix_quantization=False)",
+      ),
+      (not config.fp8_moe, "fp8_moe=False"),
+      (tuple(config.mlp_activations) == ("silu", "linear"), "mlp_activations=('silu', 'linear')"),
+      (config.mlp_activations_limit <= 0.0, "mlp_activations_limit <= 0.0"),
+      (
+          config.decoder_block not in (DecoderBlockType.GPT_OSS, DecoderBlockType.LLAMA4),
+          "decoder_block not in (gpt_oss, llama4)",
+      ),
+      (not config.moe_use_fused_gmm3d, "moe_use_fused_gmm3d=False"),
+      (not config.shard_exp_on_fsdp, "shard_exp_on_fsdp=False"),
+      (not config.use_2d_fsdp_sharding, "use_2d_fsdp_sharding=False"),
+      (not config.use_batch_split_schedule, "use_batch_split_schedule=False"),
+      (not config.moe_flat_fsdp_weights, "moe_flat_fsdp_weights=False"),
+      (not config.moe_tc_ragged_3d_gmm, "moe_tc_ragged_3d_gmm=False"),
+      (not config.moe_tc_ragged_3d_dispatch, "moe_tc_ragged_3d_dispatch=False"),
+      (not config.moe_accumulate_chunk_wgrad, "moe_accumulate_chunk_wgrad=False"),
+      (not config.moe_gmm_v2_tail_chunks, "moe_gmm_v2_tail_chunks=False"),
+      (config.expert_replicas_per_device == 0, "expert_replicas_per_device=0"),
+      (
+          config.attention not in ("vllm_rpa", "vllm_batched_rpa", "vllm_batched_rpa_long_ctx"),
+          "non-vllm_rpa attention",
+      ),
+      (mlp_shards == 1, f"unsharded mlp_moe (tensor parallelism = 1, got shards={mlp_shards})"),
+      (effective_mlp > 0 and effective_mlp % 128 == 0, f"positive moe_mlp_dim divisible by 128 (got {effective_mlp})"),
+      (
+          effective_mlp > 0 and config.wi_tile_fwd_mlp_dim >= 2 * effective_mlp,
+          f"wi_tile_fwd_mlp_dim >= 2 * moe_mlp_dim ({2 * effective_mlp}; got {config.wi_tile_fwd_mlp_dim}, "
+          "set wi_tile_fwd_rhs_buffer_count=2 if needed for VMEM)",
+      ),
+      _remat_keeps_moe_tensor_requirement(config, "up-projection outputs", _MOE_UP_PROJECTION_REMAT_NAMES),
+  ]
+  uses_eval_rules = (
+      bool(config.logical_axis_rules_for_eval) and config.logical_axis_rules_for_eval != config.logical_axis_rules
+  ) or (
+      config.custom_mesh_and_rule_for_eval not in (None, CustomRule.DEFAULT, CustomRule.DEFAULT.value)
+      and config.custom_mesh_and_rule_for_eval != config.custom_mesh_and_rule
+  )
+  if uses_eval_rules:
+    if config.logical_axis_rules_for_eval:
+      eval_mlp_shards = _expert_mlp_dim_shards(config, rules=config.logical_axis_rules_for_eval)
+      requirements.append(
+          (
+              eval_mlp_shards == 1,
+              f"unsharded mlp_moe in logical_axis_rules_for_eval (got shards={eval_mlp_shards})",
+          )
+      )
+    requirements.append(
+        (
+            effective_mlp > 0 and config.eval_wi_tile_fwd_mlp_dim >= 2 * effective_mlp,
+            f"eval_wi_tile_fwd_mlp_dim >= 2 * moe_mlp_dim ({2 * effective_mlp}; got "
+            f"{config.eval_wi_tile_fwd_mlp_dim}) when custom eval axis rules are active",
+        )
+    )
+  if mode in ("swiglu_fwd_bwd", "full"):
+    requirements.extend(
+        [
+            (
+                0 < effective_mlp <= config.wo_tile_dlhs_mlp_dim,
+                f"wo_tile_dlhs_mlp_dim >= moe_mlp_dim ({effective_mlp}; got {config.wo_tile_dlhs_mlp_dim})",
+            ),
+            (not config.moe_tc_ragged_weights_on_activation, "moe_tc_ragged_weights_on_activation=False"),
+            (not config.moe_sc_gather_reduce, "moe_sc_gather_reduce=False"),
+        ]
+    )
+  if mode == "full":
+    requirements.extend(
+        [
+            (config.use_ring_of_experts, "use_ring_of_experts=True"),
+            (config.use_ragged_sort, "use_ragged_sort=True"),
+            (not config.moe_tc_ragged_sort, "moe_tc_ragged_sort=False"),
+            _remat_keeps_moe_tensor_requirement(config, "down-projection output", _MOE_DOWN_PROJECTION_REMAT_NAMES),
+        ]
+    )
+  unmet = [req for ok, req in requirements if not ok]
+  if unmet:
+    raise ValueError(f"moe_gmm_fusion_mode={mode!r} requires: {'; '.join(unmet)}.")
+
+
 def _validate_moe_tc_kernels(config) -> None:
   """moe_tc_combine / moe_tc_permute only replace the plain sparse_matmul unsort / token gather; reject them elsewhere."""
   for block_field in ("moe_tc_combine_block_tokens", "moe_tc_permute_block_tokens"):
@@ -10773,6 +11060,7 @@ class MaxTextConfig(
     self.validate_query_proj_kernel_gather_once(self)
     self.validate_gather_scanned_kernels_once(self)
     self.validate_scan_remat_prevent_cse(self)
+    _validate_moe_gmm_fusion_mode(self)
     return self
 
 
@@ -11334,4 +11622,5 @@ class RLConfig(
     MaxTextConfig.validate_query_proj_kernel_gather_once(self)
     MaxTextConfig.validate_gather_scanned_kernels_once(self)
     MaxTextConfig.validate_scan_remat_prevent_cse(self)
+    _validate_moe_gmm_fusion_mode(self)
     return self

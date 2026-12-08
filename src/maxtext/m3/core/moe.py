@@ -410,6 +410,7 @@ _UNSUPPORTED_BOOL_OFF_MOE_FIELDS: tuple[str, ...] = (
     "use_2d_fsdp_sharding",
     "moe_fsdp_use_two_stage_all_gather",
     "moe_wo_fsdp_on_mlp",
+    "moe_transpose_wo_drhs",
     "moe_use_fused_gmm3d",
     "moe_dispatch_no_expert_sharding",
     "moe_use_megatron_seq_aux_loss",
@@ -487,6 +488,7 @@ _UNSUPPORTED_ENUM_STR_MOE_FIELDS: dict[str, str] = {
     "moe_routing_index_math": "sort",
     "moe_quant_dtype": "bf16",
     "moe_fake_quant_dtype": "bf16",
+    "moe_gmm_fusion_mode": "none",
 }
 
 _UNSUPPORTED_FLOAT_MOE_FIELDS: dict[str, float] = {
@@ -532,6 +534,7 @@ _UNSUPPORTED_INT_MOE_FIELDS: dict[str, int] = {
     "wi_tile_fwd_batch_seq": 512,
     "wi_tile_fwd_embed_dim": 1024,
     "wi_tile_fwd_mlp_dim": 1024,
+    "wi_tile_fwd_rhs_buffer_count": 0,
     "eval_wi_tile_fwd_batch_seq": 512,
     "eval_wi_tile_fwd_embed_dim": 1024,
     "eval_wi_tile_fwd_mlp_dim": 1024,

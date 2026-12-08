@@ -50,19 +50,161 @@ MLA with DeepSeek's, so a bug in those would cancel here: `qwen35_model_test` (a
 experts (top-k = E), for the reason ds_ep_parity's docstring gives: top-k with k < E flips on last-bit
 differences.  The MoE half alone (QwenMoeVsPort) is where top-k < E is checked, at router logits with no ties.
 """
+import dataclasses
 import unittest
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 from jax.sharding import NamedSharding, PartitionSpec as P
+import pytest
 
 from maxtext.experimental.mpmd.jax import ds_ep
+from maxtext.experimental.mpmd.jax import ds_ep_pipeline as dsp
 from maxtext.experimental.mpmd.jax import testing
+# Functions and constants only: a TestCase imported here would be collected, and run, a second time.
+from tests.unit.mpmd_test.ds_ep_test import (
+    HAVE_TOKAMAX,
+    TILE,
+    XLA_KERNELS,
+    _count_eqns,
+    _program_jaxpr,
+    assert_bitwise,
+    assert_same_run,
+    check_repeat_plan,
+    check_split,
+    check_split_last,
+    check_zero_bubble,
+    host_weights,
+    mode_run,
+    pipe,
+    reference,
+    tiny,
+    zb_ep,
+)
+from maxtext.experimental.mpmd.jax.qwen35.config import Qwen35Config, qwen35_35b
 
 
 def setUpModule():
   testing.require_cpu()
+
+
+# ds_ep_test.tiny()'s widths for the Qwen3.5 family: vocab 512, emb 256, MoE width 256, 8 experts, top-2, seq 256;
+# gated attention of 4 query / 2 kv heads of 64 (GQA 2:1; rotary dim 16, so mRoPE (3, 3, 2)); a Gated DeltaNet of
+# 2 key / 16 value heads of 32 -- 8 value heads a key head, as Qwen3.8-2.4T has (Qwen3.5-397B: 4) -- in chunks of
+# 64 tokens.
+Q_TINY = dict(
+    vocab_size=512,
+    emb_dim=256,
+    num_query_heads=4,
+    num_kv_heads=2,
+    head_dim=64,
+    mrope_section=(3, 3, 2),
+    gdn_num_key_heads=2,
+    gdn_num_value_heads=16,
+    gdn_key_head_dim=32,
+    gdn_value_head_dim=32,
+    gdn_chunk_size=64,
+    moe_mlp_dim=256,
+    num_experts=8,
+    num_experts_per_tok=2,
+    shared_experts=1,
+    max_target_length=256,
+    attention_kernel="tokamax_splash",
+    sa_block_q=128,
+    sa_block_kv=128,
+    sa_block_kv_compute=128,
+)
+
+
+def qtiny(layers=4, **kw):
+  """ds_ep_test.tiny() for the Qwen3.5 family (Q_TINY): bf16 compute, megablox experts and the ragged sort,
+  tokamax splash attention, the reduce-scatters in fp32."""
+  base = dict(
+      model=Qwen35Config(num_decoder_layers=layers, **Q_TINY), wi_tiling=TILE, wo_tiling=TILE, rs_dtype=jnp.float32
+  )
+  base.update(kw)
+  return ds_ep.StageConfig(**base)
+
+
+def qtiny_xla(layers=4, **kw):
+  """qtiny() on XLA's ops instead of MaxText's kernels (ds_ep_test.tiny_xla): `ragged_dot` experts and the argsort
+  dispatch, fp32 compute, tokamax splash where tokamax is installed (else the reference attention)."""
+  scfg = qtiny(layers, **{**XLA_KERNELS, **kw})
+  return dataclasses.replace(
+      scfg,
+      model=scfg.model.replace(dtype=jnp.float32, attention_kernel="tokamax_splash" if HAVE_TOKAMAX else "reference"),
+  )
+
+
+# ------------------------------------------------------------ the split backward (I and W)
+@pytest.mark.scheduled_only
+@testing.needs_devices(4)
+class QwenSplitBackward(unittest.TestCase):
+  """ds_ep_test.SplitBackward for a Qwen3.5-family chunk (ds_ep_test.check_split): a Gated DeltaNet layer, then the
+  gated attention one, on one FSDP 2 x EP 2 stage mesh -- I then W against bwd, bwda and the B part with rs_self,
+  bit for bit under XLA's default options and with excess precision off, and W the weight gradients' flops.  And the
+  fused last chunk cut into AI and W (ds_ep_test.SplitLast: check_split_last)."""
+
+  @staticmethod
+  def chunk(scfg, layers=(2, 3)):
+    return ds_ep.ChunkSpec(1, layers, False, False, 0, kinds=ds_ep.layer_kinds(scfg.model, layers))
+
+  def test_gdn_attention(self):
+    """The benchmark's kernels: megablox, the ragged sort, tokamax splash; bf16."""
+    scfg = qtiny(layers=4, fsdp=2, ep=2)
+    pr, _, _ = check_split(self, scfg, self.chunk(scfg))
+    self.assertEqual(pr.ch.kinds, ("gdn", "attn"))
+
+  def test_xla_kernels(self):
+    """XLA's ops in fp32 (qtiny_xla): ragged_dot experts after the argsort dispatch."""
+    scfg = qtiny_xla(layers=4, fsdp=2, ep=2)
+    check_split(self, scfg, self.chunk(scfg))
+
+  def test_top_k_routing(self):
+    """Top-k routing: a softmax over each token's k logits in fp32, renormalised in bf16 (norm_topk_prob)."""
+    scfg = qtiny(layers=4, fsdp=2, ep=2, random_routing=False)
+    check_split(self, scfg, self.chunk(scfg))
+
+  def test_batch_split(self):
+    """Batch split (the family's own, split_layers): each mixer in the phase DeepSeek's attention runs in."""
+    scfg = qtiny(layers=4, fsdp=2, ep=2, batch_split=True)
+    check_split(self, scfg, self.chunk(scfg), mbs=8)
+
+  def test_last_chunk(self):
+    """The fused last chunk (a Gated DeltaNet layer, then the gated attention one, and the zero-centred final norm's
+    head) cut into AI and W for --zb-split-last (ds_ep_test.check_split_last), in bf16 on the benchmark's kernels and
+    in fp32 on XLA's ops."""
+    for scfg in (qtiny(layers=4, fsdp=2, ep=2), qtiny_xla(layers=4, fsdp=2, ep=2)):
+      with self.subTest(gmm_impl=scfg.gmm_impl):
+        ch = ds_ep.ChunkSpec(2, (2, 3), False, True, 0, kinds=ds_ep.layer_kinds(scfg.model, (2, 3)))
+        check_split_last(self, scfg, ch)
+
+
+@pytest.mark.scheduled_only
+@testing.needs_devices(4)
+@testing.needs_ynn_off(
+    "XLA:CPU's YNNPACK fusions compile a Qwen3.5-family chunk's split backward otherwise than its fused one, a "
+    "gradient one rounding apart (QwenSplitBackward compiles its programs with them off)"
+)
+class QwenZeroBubble(unittest.TestCase):
+  """zbh1 and zbh2 on Qwen3.5-family chunks against 1F1B, bit for bit (ds_ep_test.check_zero_bubble: the loss
+  partials, every reduced gradient, the stage sumsqs, two AdamW steps): four stages of two layers -- the middle
+  chunks, both split, a Gated DeltaNet layer then the gated attention one, and two Gated DeltaNet layers -- of EP 2
+  where there are 8 devices (else EP 1), on the benchmark's kernels in bf16 (megablox, the ragged sort, tokamax
+  splash), with batch split (the family's own, split_layers), and with the last chunk split too (zb_split_last)."""
+
+  def test_gdn_attention(self):
+    p = check_zero_bubble(self, qtiny(layers=8, fsdp=1, ep=zb_ep(4)))[0]
+    self.assertEqual([ch.kinds for ch in p.chunks[1:3]], [("gdn", "attn"), ("gdn", "gdn")])
+
+  def test_batch_split(self):
+    check_zero_bubble(self, qtiny(layers=8, fsdp=1, ep=zb_ep(4), batch_split=True))
+
+  def test_split_last(self):
+    """The last chunk split too (zb_split_last): at four stages, every chunk but the first split."""
+    variants = [(name, {"zb_split_last": True}) for name in dsp.ZB_SCHEDULES]
+    check_zero_bubble(self, qtiny(layers=8, fsdp=1, ep=zb_ep(4)), variants=variants)
 
 
 class QwenDispatchVsMaxText(unittest.TestCase):

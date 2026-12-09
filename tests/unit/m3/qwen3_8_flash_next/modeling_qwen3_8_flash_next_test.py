@@ -873,6 +873,326 @@ class Qwen3_8GDNNumericsTest(absltest.TestCase):
           # (~1e-7 absolute); the product-form inverse this guards against is off by O(1) here.
           _assert_allclose_to_scale(g_block_doubling, g_solve, atol_scale=1e-4)
 
+  @staticmethod
+  def _seg_cat(bs: int, *runs: tuple[int, int]) -> jax.Array:
+    return jnp.concatenate([jnp.full((bs, n), v, dtype=jnp.int32) for v, n in runs], axis=1)
+
+  @staticmethod
+  def _make_packed_gdn_fixture(seed: int, batch_size: int):
+    """Builds a Qwen3_8GatedDeltaNet module and packed multi-document inputs with padding."""
+    rng = np.random.default_rng(seed)
+    emb_dim = 64
+    mod = modeling_qwen3_8_flash_next.Qwen3_8GatedDeltaNet(
+        emb_dim=emb_dim,
+        num_k_heads=2,
+        num_v_heads=4,
+        head_k_dim=16,
+        head_v_dim=24,
+        conv_kernel_size=4,
+        chunk_size=16,
+        output_gate_activation="sigmoid",
+        dtype=jnp.float32,
+        weight_dtype=jnp.float32,
+        rngs=nnx.Rngs(7),
+    )
+    lens = [9, 14, 11]
+    pad_mid, pad_end = 3, 5
+    x1 = jnp.array(rng.standard_normal((batch_size, lens[0], emb_dim), dtype=np.float32))
+    x2 = jnp.array(rng.standard_normal((batch_size, lens[1], emb_dim), dtype=np.float32))
+    x_pad_mid = jnp.array(rng.standard_normal((batch_size, pad_mid, emb_dim), dtype=np.float32))
+    x3 = jnp.array(rng.standard_normal((batch_size, lens[2], emb_dim), dtype=np.float32))
+    x_pad_end = jnp.array(rng.standard_normal((batch_size, pad_end, emb_dim), dtype=np.float32))
+    x_pack = jnp.concatenate([x1, x2, x_pad_mid, x3, x_pad_end], axis=1)
+    seg_pack = Qwen3_8GDNNumericsTest._seg_cat(
+        batch_size, (1, lens[0]), (2, lens[1]), (0, pad_mid), (3, lens[2]), (0, pad_end)
+    )
+    return rng, mod, (x1, x2, x3), lens, (pad_mid, pad_end), x_pack, seg_pack, (seg_pack != 0).astype(jnp.int32)
+
+  def test_chunk_and_recurrent_packed_segment_reset_forward_and_grad(self):
+    """Verifies packed `segment_ids` resets match concatenated unpacked runs in forward, state, and grads."""
+    rng = np.random.default_rng(2029)
+    b, h, d_k, d_v, chunk_size = 2, 4, 16, 24, 16
+    lens = [16, 9, 11]
+    docs = [
+        (
+            jnp.array(rng.standard_normal((b, l, h, d_k), dtype=np.float32)),
+            jnp.array(rng.standard_normal((b, l, h, d_k), dtype=np.float32)),
+            jnp.array(rng.standard_normal((b, l, h, d_v), dtype=np.float32)),
+            jnp.array(-rng.uniform(0.02, 0.4, size=(b, l, h)).astype(np.float32)),
+            jnp.array(rng.uniform(0.1, 0.9, size=(b, l, h)).astype(np.float32)),
+        )
+        for l in lens
+    ]
+    q_p, k_p, v_p, g_p, b_p = (jnp.concatenate([d[i] for d in docs], axis=1) for i in range(5))
+    seg_p = jnp.concatenate([jnp.full((b, l), idx + 1, dtype=jnp.int32) for idx, l in enumerate(lens)], axis=1)
+
+    unpacked_outs = [
+        modeling_qwen3_8_flash_next.jax_chunk_gated_delta_rule(
+            q_d, k_d, v_d, g_d, b_d, chunk_size=chunk_size, output_final_state=True
+        )
+        for q_d, k_d, v_d, g_d, b_d in docs
+    ]
+    out_want = jnp.concatenate([o for o, _ in unpacked_outs], axis=1)
+    last_state_want = unpacked_outs[-1][1]
+
+    for inv_mode in ("block_doubling", "solve"):
+      out_got, state_got = modeling_qwen3_8_flash_next.jax_chunk_gated_delta_rule(
+          q_p,
+          k_p,
+          v_p,
+          g_p,
+          b_p,
+          chunk_size=chunk_size,
+          output_final_state=True,
+          chunk_inverse=inv_mode,
+          segment_ids=seg_p,
+      )
+      np.testing.assert_allclose(np.array(out_got), np.array(out_want), rtol=1e-5, atol=1e-5)
+      np.testing.assert_allclose(np.array(state_got), np.array(last_state_want), rtol=1e-5, atol=1e-5)
+
+    rec_out, rec_state = modeling_qwen3_8_flash_next.jax_recurrent_gated_delta_rule(
+        q_p, k_p, v_p, g_p, b_p, output_final_state=True, segment_ids=seg_p
+    )
+    np.testing.assert_allclose(np.array(rec_out), np.array(out_want), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(np.array(rec_state), np.array(last_state_want), rtol=1e-5, atol=1e-5)
+
+    # Negative control: omitting `segment_ids` leaks recurrent state from doc 1 into later docs.
+    out_leaked, _ = modeling_qwen3_8_flash_next.jax_chunk_gated_delta_rule(
+        q_p, k_p, v_p, g_p, b_p, chunk_size=chunk_size, segment_ids=None
+    )
+    self.assertGreater(float(jnp.max(jnp.abs(out_leaked[:, lens[0] :] - out_want[:, lens[0] :]))), 1e-2)
+
+    cotangent = jnp.array(rng.standard_normal(out_want.shape, dtype=np.float32))
+    splits = [int(x) for x in np.cumsum(lens[:-1])]
+
+    def loss_packed(q_in, k_in, v_in, g_in, b_in):
+      o, _ = modeling_qwen3_8_flash_next.jax_chunk_gated_delta_rule(
+          q_in, k_in, v_in, g_in, b_in, chunk_size=chunk_size, segment_ids=seg_p
+      )
+      return jnp.sum(o * cotangent)
+
+    def loss_unpacked(q_in, k_in, v_in, g_in, b_in):
+      outs = [
+          modeling_qwen3_8_flash_next.jax_chunk_gated_delta_rule(qd, kd, vd, gd, bd, chunk_size=chunk_size)[0]
+          for qd, kd, vd, gd, bd in zip(*(jnp.split(x, splits, axis=1) for x in (q_in, k_in, v_in, g_in, b_in)))
+      ]
+      return jnp.sum(jnp.concatenate(outs, axis=1) * cotangent)
+
+    grad_packed = jax.jit(jax.grad(loss_packed, argnums=(0, 1, 2, 3, 4)))
+    grad_unpacked = jax.jit(jax.grad(loss_unpacked, argnums=(0, 1, 2, 3, 4)))
+    for g_got, g_want in zip(grad_packed(q_p, k_p, v_p, g_p, b_p), grad_unpacked(q_p, k_p, v_p, g_p, b_p)):
+      np.testing.assert_allclose(np.array(g_got), np.array(g_want), rtol=1e-5, atol=1e-5)
+
+    # Steep decay (-5.0) gradient finiteness under packed segments.
+    for grad in grad_packed(q_p, k_p, v_p, jnp.full_like(g_p, -5.0), b_p):
+      self.assertTrue(np.all(np.isfinite(np.array(grad))))
+
+    # Leading padding + interior padding + non-None initial_state parity (forward, state, and jax.grad vs recurrent).
+    init_st = jnp.array(rng.standard_normal((b, h, d_k, d_v), dtype=np.float32))
+    lead_pad = 3
+    q_lp, k_lp, v_lp = (jnp.pad(x[:, :24], ((0, 0), (lead_pad, 0), (0, 0), (0, 0))) for x in (q_p, k_p, v_p))
+    g_lp, b_lp = (jnp.pad(x[:, :24], ((0, 0), (lead_pad, 0), (0, 0))) for x in (g_p, b_p))
+    seg_lp = self._seg_cat(b, (0, lead_pad), (1, 9), (0, 2), (2, 13))
+    cot_lp = jnp.array(rng.standard_normal(v_lp.shape, dtype=np.float32))
+
+    def _run_lp(fn, inputs):
+      q_i, k_i, v_i, g_i, b_i, s_i = inputs
+      kw = {"chunk_size": chunk_size} if fn is modeling_qwen3_8_flash_next.jax_chunk_gated_delta_rule else {}
+      o, st = fn(q_i, k_i, v_i, g_i, b_i, initial_state=s_i, output_final_state=True, segment_ids=seg_lp, **kw)
+      return jnp.sum(o * cot_lp) + jnp.sum(st), (o, st)
+
+    lp_inputs = (q_lp, k_lp, v_lp, g_lp, b_lp, init_st)
+    (_, (o_c_lp, st_c_lp)), g_c_lp = jax.jit(
+        jax.value_and_grad(lambda x: _run_lp(modeling_qwen3_8_flash_next.jax_chunk_gated_delta_rule, x), has_aux=True)
+    )(lp_inputs)
+    (_, (o_r_lp, st_r_lp)), g_r_lp = jax.jit(
+        jax.value_and_grad(lambda x: _run_lp(modeling_qwen3_8_flash_next.jax_recurrent_gated_delta_rule, x), has_aux=True)
+    )(lp_inputs)
+    np.testing.assert_allclose(np.array(o_c_lp), np.array(o_r_lp), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(np.array(st_c_lp), np.array(st_r_lp), rtol=1e-5, atol=1e-5)
+    for gc, gr in zip(g_c_lp, g_r_lp):
+      np.testing.assert_allclose(np.array(gc), np.array(gr), rtol=1e-5, atol=1e-5)
+
+    # Steep seg 1 (-100) + weak seg 2 (-1e-4) + trailing pad [0]*16 in one chunk must not cancel in f32 cumsum.
+    cs_m = 64
+    qm, km, vm = (jnp.array(rng.standard_normal((1, cs_m, 1, 4), dtype=np.float32)) for _ in range(3))
+    bm = jax.nn.sigmoid(jnp.array(rng.standard_normal((1, cs_m, 1), dtype=np.float32)))
+    gm = jnp.concatenate([jnp.full((1, 32, 1), -100.0), jnp.full((1, 32, 1), -1e-4)], axis=1)
+    seg_m = jnp.concatenate(
+        [jnp.ones((1, 32), jnp.int32), jnp.full((1, 16), 2, jnp.int32), jnp.zeros((1, 16), jnp.int32)], axis=1
+    )
+    cot_m = jnp.array(rng.standard_normal((1, 16, 1, 4), dtype=np.float32))
+
+    def _run_mix(inputs, inv_m, seg_in, out_sl):
+      o, st = modeling_qwen3_8_flash_next.jax_chunk_gated_delta_rule(
+          *inputs, chunk_size=cs_m, chunk_inverse=inv_m, segment_ids=seg_in, output_final_state=True
+      )
+      assert st is not None
+      return jnp.sum(o[:, out_sl] * cot_m) + jnp.sum(st), (o, st)
+
+    (_, (om_ref, stm_ref)), gm_ref = jax.jit(
+        jax.value_and_grad(lambda x: _run_mix(x, "block_doubling", None, slice(None)), has_aux=True)
+    )((qm[:, 32:48], km[:, 32:48], vm[:, 32:48], gm[:, 32:48], bm[:, 32:48]))
+    for inv_m in ("block_doubling", "solve"):
+      (_, (om_p, stm_p)), gm_p = jax.jit(
+          jax.value_and_grad(lambda x, im=inv_m: _run_mix(x, im, seg_m, slice(32, 48)), has_aux=True)
+      )((qm, km, vm, gm, bm))
+      np.testing.assert_allclose(np.array(om_p[:, 32:48]), np.array(om_ref), rtol=1e-5, atol=1e-5)
+      np.testing.assert_allclose(np.array(stm_p), np.array(stm_ref), rtol=1e-5, atol=1e-5)
+      np.testing.assert_allclose(np.array(gm_p[3][:, 32:48]), np.array(gm_ref[3]), rtol=1e-5, atol=1e-5)
+
+  def test_gdn_layer_packed_sequences_forward_grad_and_negative_control(self):
+    """Verifies `Qwen3_8GatedDeltaNet` and `Qwen3_8DecoderLayer` reset conv1d and recurrence across packed segments."""
+    b, emb_dim = 2, 64
+    rng, mod, (x1, x2, x3), lens, (pad_mid, pad_end), x_pack, seg_pack, conv_mask = self._make_packed_gdn_fixture(2030, b)
+    qkv_p = jnp.array(rng.standard_normal((b, 16, mod.conv1d.in_features), dtype=np.float32))
+    w_c = jnp.squeeze(mod.conv1d.kernel[...], axis=1).astype(jnp.float32)
+    x_cp = jnp.pad(qkv_p, ((0, 0), (w_c.shape[0] - 1, 0), (0, 0)))
+    ref_conv = sum(x_cp[:, k : k + 16, :] * w_c[k] for k in range(w_c.shape[0]))
+    np.testing.assert_allclose(
+        np.array(nnx.jit(lambda c, x: c(x))(mod.conv1d, qkv_p)), np.array(ref_conv), rtol=1e-5, atol=1e-5
+    )
+    self.assertEqual(mod.conv1d.precision, jax.lax.Precision.HIGHEST)
+    cfg = _get_mini_config(
+        base_output_directory="/tmp/maxtext_test_out",
+        scan_layers=False,
+        base_num_decoder_layers=4,
+        dtype="float32",
+        weight_dtype="float32",
+    )
+    layer = modeling_qwen3_8_flash_next.Qwen3_8DecoderLayer(cfg, layer_idx=0, include_ple=False, rngs=nnx.Rngs(11))
+    self.assertEqual(layer.layer_type, "linear_attention")
+    self.assertIsNone(
+        modeling_qwen3_8_flash_next.Qwen3_8DecoderLayer(
+            _get_mini_config(
+                base_output_directory="/tmp/maxtext_test_out",
+                scan_layers=False,
+                base_num_decoder_layers=4,
+                dtype="bfloat16",
+            ),
+            layer_idx=0,
+            include_ple=False,
+            rngs=nnx.Rngs(12),
+        ).linear_attn.conv1d.precision
+    )
+
+    with jax.default_matmul_precision("highest"):
+
+      @nnx.jit
+      def _fwd(m, x_in, mask, seg):
+        return m(x_in, attention_mask=mask, segment_ids=seg, output_final_state=True)
+
+      out_pack, state_pack = _fwd(mod, x_pack, conv_mask, seg_pack)
+      out1, _ = mod(x1, output_final_state=True)
+      out2, _ = _fwd(mod, x2, None, None)
+      out3, state3 = _fwd(mod, x3, None, None)
+      z_mid = jnp.zeros((b, pad_mid, emb_dim), dtype=jnp.float32)
+      z_end = jnp.zeros((b, pad_end, emb_dim), dtype=jnp.float32)
+      out_want = jnp.concatenate([out1, out2, z_mid, out3, z_end], axis=1)
+      np.testing.assert_allclose(np.array(out_pack), np.array(out_want), rtol=1e-5, atol=1e-5)
+      np.testing.assert_allclose(np.array(state_pack), np.array(state3), rtol=1e-5, atol=1e-5)
+
+      # Negative control: `attention_mask=conv_mask` alone leaks conv1d + recurrence across docs.
+      out_no_seg, _ = _fwd(mod, x_pack, conv_mask, None)
+      self.assertGreater(float(jnp.max(jnp.abs(out_no_seg[:, lens[0] : lens[0] + lens[1]] - out2))), 1e-2)
+
+      cot1, cot2, cot3 = (jnp.array(rng.standard_normal(o.shape, dtype=np.float32)) for o in (out1, out2, out3))
+      cot_pack = jnp.concatenate([cot1, cot2, z_mid, cot3, z_end], axis=1)
+
+      @nnx.jit
+      def _packed_vg(m, x_in):
+        return nnx.value_and_grad(
+            lambda mod_i, xi: jnp.sum(mod_i(xi, attention_mask=conv_mask, segment_ids=seg_pack) * cot_pack),
+            argnums=(0, 1),
+        )(m, x_in)
+
+      @nnx.jit
+      def _unpacked_vg(m, a, c, d):
+        return nnx.value_and_grad(
+            lambda mod_i, a_i, c_i, d_i: (
+                jnp.sum(mod_i(a_i) * cot1) + jnp.sum(mod_i(c_i) * cot2) + jnp.sum(mod_i(d_i) * cot3)
+            ),
+            argnums=(0, 1, 2, 3),
+        )(m, a, c, d)
+
+      _, (g_mod_pack, gx_pack) = _packed_vg(mod, x_pack)
+      _, (g_mod_unp, gx1, gx2, gx3) = _unpacked_vg(mod, x1, x2, x3)
+      _assert_allclose_to_scale(gx_pack[:, : lens[0]], gx1, rtol=1e-5, atol_scale=1e-5)
+      _assert_allclose_to_scale(gx_pack[:, lens[0] : lens[0] + lens[1]], gx2, rtol=1e-5, atol_scale=1e-5)
+      s3 = lens[0] + lens[1] + pad_mid
+      _assert_allclose_to_scale(gx_pack[:, s3 : s3 + lens[2]], gx3, rtol=1e-5, atol_scale=1e-5)
+      for p_got, p_want in zip(jax.tree_util.tree_leaves(g_mod_pack), jax.tree_util.tree_leaves(g_mod_unp)):
+        _assert_allclose_to_scale(p_got, p_want, rtol=1e-5, atol_scale=1e-5)
+
+      # Reused segment IDs (`[1, ..., 2, 1, ...]`) and interior `attention_mask == 0` gap (`eff_seg=[1, ..., 0, 1, ...]`).
+      x_reuse = jnp.concatenate([x1, jnp.array(rng.standard_normal((b, 1, emb_dim), dtype=np.float32)), x2], axis=1)
+      seg_reuse = self._seg_cat(b, (1, lens[0]), (2, 1), (1, lens[1]))
+      out_reuse, _ = _fwd(mod, x_reuse, None, seg_reuse)
+      np.testing.assert_allclose(np.array(out_reuse[:, lens[0] + 1 :]), np.array(out2), rtol=1e-5, atol=1e-5)
+      mask_gap = self._seg_cat(b, (1, lens[0]), (0, 1), (1, lens[1]))
+      out_gap, _ = _fwd(mod, x_reuse, mask_gap, jnp.ones_like(mask_gap))
+      np.testing.assert_allclose(np.array(out_gap[:, lens[0] + 1 :]), np.array(out2), rtol=1e-5, atol=1e-5)
+
+      # DecoderLayer plumbing: `segment_ids` prevents doc 1 from leaking into doc 2 through `linear_attn`.
+      hc_emb = int(cfg.hc_count) * int(cfg.emb_dim)
+      h1_a = jnp.array(rng.standard_normal((1, 10, hc_emb), dtype=np.float32))
+      h1_b = jnp.array(rng.standard_normal((1, 10, hc_emb), dtype=np.float32) * 5.0)
+      h2 = jnp.array(rng.standard_normal((1, 12, hc_emb), dtype=np.float32))
+      seg_dl = jnp.concatenate([jnp.ones((1, 10), dtype=jnp.int32), jnp.full((1, 12), 2, dtype=jnp.int32)], axis=1)
+      cm_dl = jnp.ones((1, 22), dtype=jnp.int32)
+
+      @nnx.jit
+      def _run_layer(lyr, h, cm, seg):
+        return lyr(h, conv_mask=cm, segment_ids=seg)
+
+      out_dl_a = _run_layer(layer, jnp.concatenate([h1_a, h2], axis=1), cm_dl, seg_dl)
+      out_dl_b = _run_layer(layer, jnp.concatenate([h1_b, h2], axis=1), cm_dl, seg_dl)
+      np.testing.assert_allclose(np.array(out_dl_a[:, 10:]), np.array(out_dl_b[:, 10:]), rtol=1e-5, atol=1e-5)
+      np.testing.assert_allclose(
+          np.array(out_dl_a[:, 10:]), np.array(_run_layer(layer, h2, None, None)), rtol=1e-5, atol=1e-5
+      )
+      out_dl_a_unreset = _run_layer(layer, jnp.concatenate([h1_a, h2], axis=1), cm_dl, None)
+      out_dl_b_unreset = _run_layer(layer, jnp.concatenate([h1_b, h2], axis=1), cm_dl, None)
+      self.assertGreater(float(jnp.max(jnp.abs(out_dl_a_unreset[:, 10:] - out_dl_b_unreset[:, 10:]))), 1e-2)
+
+  def test_gdn_layer_packed_sequences_4_device_sharded_forward_and_grads(self):
+    """Verifies 4-device data-sharded packed GDN forward and gradients match unsharded execution."""
+    devs = jax.devices()
+    if len(devs) < 4:
+      self.skipTest(f"Requires >= 4 JAX devices, got {len(devs)}.")
+    rng, mod, _, _, _, x_pack, seg_pack, conv_mask = self._make_packed_gdn_fixture(2031, 4)
+    cot = jnp.array(rng.standard_normal(x_pack.shape, dtype=np.float32))
+
+    def _loss_and_out(m, x_in, m_in, s_in, c_in):
+      out = m(x_in, attention_mask=m_in, segment_ids=s_in)
+      return jnp.sum(out * c_in), out
+
+    @nnx.jit
+    def _step(m, x_in, m_in, s_in, c_in):
+      return nnx.value_and_grad(_loss_and_out, argnums=(0, 1), has_aux=True)(m, x_in, m_in, s_in, c_in)
+
+    (_, out_unsharded), (g_mod_unsharded, gx_unsharded) = _step(mod, x_pack, conv_mask, seg_pack, cot)
+    mesh = jax.sharding.Mesh(np.array(devs[:4]), ("data",))
+    sh_tok = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("data", None, None))
+    sh_seg = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("data", None))
+    mod_sharded = nnx.jit(
+        lambda m: jax.tree.map(
+            lambda x: jax.device_put(x, jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())), m
+        )
+    )(mod)
+
+    (_, out_sharded), (g_mod_sharded, gx_sharded) = _step(
+        mod_sharded,
+        jax.device_put(x_pack, sh_tok),
+        jax.device_put(conv_mask, sh_seg),
+        jax.device_put(seg_pack, sh_seg),
+        jax.device_put(cot, sh_tok),
+    )
+    np.testing.assert_allclose(np.array(out_sharded), np.array(out_unsharded), rtol=1e-5, atol=1e-5)
+    _assert_allclose_to_scale(gx_sharded, gx_unsharded, rtol=1e-5, atol_scale=1e-5)
+    for p_got, p_want in zip(jax.tree_util.tree_leaves(g_mod_sharded), jax.tree_util.tree_leaves(g_mod_unsharded)):
+      _assert_allclose_to_scale(p_got, p_want, rtol=1e-5, atol_scale=1e-5)
+
 
 # =================================================================================================
 # Qwen Sparse Attention and indexer

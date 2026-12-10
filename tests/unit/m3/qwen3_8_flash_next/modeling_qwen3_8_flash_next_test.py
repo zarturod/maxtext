@@ -1193,6 +1193,249 @@ class Qwen3_8GDNNumericsTest(absltest.TestCase):
     for p_got, p_want in zip(jax.tree_util.tree_leaves(g_mod_sharded), jax.tree_util.tree_leaves(g_mod_unsharded)):
       _assert_allclose_to_scale(p_got, p_want, rtol=1e-5, atol_scale=1e-5)
 
+  @staticmethod
+  def _run_chunk_remat_vg(
+      q: jax.Array,
+      k: jax.Array,
+      v: jax.Array,
+      g: jax.Array,
+      beta: jax.Array,
+      init_state: jax.Array,
+      chunk_size: int,
+      inv_mode: str,
+      seg_arg: jax.Array | None,
+      remat_flag: bool,
+      cot_out: jax.Array,
+      cot_st: jax.Array,
+  ):
+    """Compiled forward/grad evaluation helper for `jax_chunk_gated_delta_rule` remat parity tests."""
+
+    def _loss(inp):
+      q_i, k_i, v_i, g_i, b_i, st_i = inp
+      o, st = modeling_qwen3_8_flash_next.jax_chunk_gated_delta_rule(
+          q_i,
+          k_i,
+          v_i,
+          g_i,
+          b_i,
+          chunk_size=chunk_size,
+          initial_state=st_i,
+          output_final_state=True,
+          chunk_inverse=inv_mode,
+          segment_ids=seg_arg,
+          remat_chunks=remat_flag,
+      )
+      assert st is not None
+      return jnp.sum(o.astype(jnp.float32) * cot_out) + jnp.sum(st * cot_st), (o, st)
+
+    return jax.jit(jax.value_and_grad(_loss, has_aux=True))((q, k, v, g, beta, init_state))
+
+  def test_chunk_gated_delta_rule_remat_chunks_parity_and_residual_reduction(self):
+    """Verifies `remat_chunks=True` matches `remat_chunks=False` across fp32/bf16 and drops (C, C) scan residuals."""
+    rng = np.random.default_rng(3041)
+    b, s, h, d_k, d_v, chunk_size = 2, 32, 2, 8, 12, 16
+    q = jnp.array(rng.standard_normal((b, s, h, d_k), dtype=np.float32))
+    k = jnp.array(rng.standard_normal((b, s, h, d_k), dtype=np.float32))
+    v = jnp.array(rng.standard_normal((b, s, h, d_v), dtype=np.float32))
+    g = -jnp.abs(jnp.array(rng.standard_normal((b, s, h), dtype=np.float32))) * 0.4
+    beta = jax.nn.sigmoid(jnp.array(rng.standard_normal((b, s, h), dtype=np.float32)))
+    init_state = jnp.array(rng.standard_normal((b, h, d_k, d_v), dtype=np.float32))
+    seg = self._seg_cat(b, (1, 7), (2, 13), (0, 2), (3, 10))
+    cot_out = jnp.array(rng.standard_normal((b, s, h, d_v), dtype=np.float32))
+    cot_st = jnp.array(rng.standard_normal((b, h, d_k, d_v), dtype=np.float32))
+
+    for dt in (jnp.float32, jnp.bfloat16):
+      q_dt, k_dt, v_dt, b_dt = (x.astype(dt) for x in (q, k, v, beta))
+      (loss_t, (out_t, st_t)), gt_all = self._run_chunk_remat_vg(
+          q_dt, k_dt, v_dt, g, b_dt, init_state, chunk_size, "block_doubling", seg, True, cot_out, cot_st
+      )
+      (loss_f, (out_f, st_f)), gf_all = self._run_chunk_remat_vg(
+          q_dt, k_dt, v_dt, g, b_dt, init_state, chunk_size, "block_doubling", seg, False, cot_out, cot_st
+      )
+      np.testing.assert_array_equal(np.array(loss_t), np.array(loss_f))
+      np.testing.assert_array_equal(np.array(out_t), np.array(out_f))
+      np.testing.assert_array_equal(np.array(st_t), np.array(st_f))
+      tol = (1e-6, 1e-6) if dt == jnp.float32 else (1e-2, 1e-3)
+      for gt, gf in zip(gt_all, gf_all):
+        np.testing.assert_allclose(np.array(gt), np.array(gf), rtol=tol[0], atol=tol[1])
+
+    def _residual_stats(remat_flag: bool) -> tuple[int, int]:
+      _, f_vjp = jax.vjp(
+          lambda q_i, k_i, v_i, g_i, b_i: modeling_qwen3_8_flash_next.jax_chunk_gated_delta_rule(
+              q_i,
+              k_i,
+              v_i,
+              g_i,
+              b_i,
+              chunk_size=chunk_size,
+              chunk_inverse="block_doubling",
+              segment_ids=seg,
+              remat_chunks=remat_flag,
+          )[0],
+          q,
+          k,
+          v,
+          g,
+          beta,
+      )
+      leaves = [x for x in jax.tree_util.tree_leaves(f_vjp) if isinstance(x, jax.Array)]
+      cc_tensors = [x for x in leaves if x.ndim >= 2 and x.shape[-2:] == (chunk_size, chunk_size)]
+      return len(cc_tensors), sum(int(x.size) * int(x.dtype.itemsize) for x in leaves)
+
+    cc_no_remat, bytes_no_remat = _residual_stats(False)
+    cc_remat, bytes_remat = _residual_stats(True)
+    self.assertGreater(cc_no_remat, 0)
+    self.assertEqual(cc_remat, 0)
+    self.assertLess(bytes_remat, bytes_no_remat // 2)
+
+  def test_chunk_gqa_and_solve_remat_chunks_parity(self):
+    """Verifies GQA (`h_k < h_v`) block-doubling, `solve`, and unsegmented `remat_chunks=True` parity."""
+    rng = np.random.default_rng(3042)
+    b, s, h_k, h_v, d_k, d_v, chunk_size = 2, 32, 2, 4, 8, 12, 16
+    q_k = jnp.array(rng.standard_normal((b, s, h_k, d_k), dtype=np.float32))
+    k_k = jnp.array(rng.standard_normal((b, s, h_k, d_k), dtype=np.float32))
+    v_v = jnp.array(rng.standard_normal((b, s, h_v, d_v), dtype=np.float32))
+    g_v = -jnp.abs(jnp.array(rng.standard_normal((b, s, h_v), dtype=np.float32))) * 0.4
+    b_v = jax.nn.sigmoid(jnp.array(rng.standard_normal((b, s, h_v), dtype=np.float32)))
+    st_v = jnp.array(rng.standard_normal((b, h_v, d_k, d_v), dtype=np.float32))
+    seg = self._seg_cat(b, (1, 7), (2, 13), (0, 2), (3, 10))
+    co = jnp.array(rng.standard_normal((b, s, h_v, d_v), dtype=np.float32))
+    cs = jnp.array(rng.standard_normal((b, h_v, d_k, d_v), dtype=np.float32))
+
+    for inv_mode, seg_arg in (("solve", seg), ("block_doubling", None), ("block_doubling", seg)):
+      (loss_t, (out_t, st_t)), gt_all = self._run_chunk_remat_vg(
+          q_k, k_k, v_v, g_v, b_v, st_v, chunk_size, inv_mode, seg_arg, True, co, cs
+      )
+      (loss_f, (out_f, st_f)), gf_all = self._run_chunk_remat_vg(
+          q_k, k_k, v_v, g_v, b_v, st_v, chunk_size, inv_mode, seg_arg, False, co, cs
+      )
+      np.testing.assert_array_equal(np.array(loss_t), np.array(loss_f))
+      np.testing.assert_array_equal(np.array(out_t), np.array(out_f))
+      np.testing.assert_array_equal(np.array(st_t), np.array(st_f))
+      for gt, gf in zip(gt_all, gf_all):
+        np.testing.assert_allclose(np.array(gt), np.array(gf), rtol=1e-6, atol=1e-6)
+      if inv_mode == "block_doubling" and seg_arg is not None:
+        (_, (o_ref, st_ref)), g_ref = self._run_chunk_remat_vg(
+            jnp.repeat(q_k, h_v // h_k, axis=2),
+            jnp.repeat(k_k, h_v // h_k, axis=2),
+            v_v,
+            g_v,
+            b_v,
+            st_v,
+            chunk_size,
+            "solve",
+            seg,
+            False,
+            co,
+            cs,
+        )
+        np.testing.assert_allclose(np.array(out_t), np.array(o_ref), rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(np.array(st_t), np.array(st_ref), rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(np.array(gt_all[2]), np.array(g_ref[2]), rtol=1e-5, atol=1e-5)
+
+  def test_gdn_layer_remat_chunks_param_paths(self):
+    """Verifies `Qwen3_8GatedDeltaNet` `remat_chunks` preserves `nnx.Param` paths and matches `remat_chunks=False`."""
+    rng = np.random.default_rng(4052)
+    b, s, emb_dim = 2, 32, 64
+    kw = {
+        "emb_dim": emb_dim,
+        "num_k_heads": 2,
+        "num_v_heads": 4,
+        "head_k_dim": 16,
+        "head_v_dim": 24,
+        "conv_kernel_size": 4,
+        "chunk_size": 16,
+        "output_gate_activation": "sigmoid",
+        "dtype": jnp.float32,
+        "weight_dtype": jnp.float32,
+    }
+    mod_remat = modeling_qwen3_8_flash_next.Qwen3_8GatedDeltaNet(remat_chunks=True, rngs=nnx.Rngs(19), **kw)
+    mod_no_remat = modeling_qwen3_8_flash_next.Qwen3_8GatedDeltaNet(remat_chunks=False, rngs=nnx.Rngs(19), **kw)
+    self.assertEqual(
+        [(p, v.shape, v.dtype) for p, v in nnx.to_flat_state(nnx.state(mod_remat, nnx.Param))],
+        [(p, v.shape, v.dtype) for p, v in nnx.to_flat_state(nnx.state(mod_no_remat, nnx.Param))],
+    )
+    x = jnp.array(rng.standard_normal((b, s, emb_dim), dtype=np.float32))
+    seg = jnp.concatenate([jnp.ones((b, 14), dtype=jnp.int32), jnp.full((b, 18), 2, dtype=jnp.int32)], axis=1)
+    cot = jnp.array(rng.standard_normal((b, s, emb_dim), dtype=np.float32))
+
+    with jax.default_matmul_precision("highest"):
+
+      @nnx.jit
+      def _layer_vg(m, x_in):
+        return nnx.value_and_grad(lambda mi, xi: jnp.sum(mi(xi, segment_ids=seg) * cot), argnums=(0, 1))(m, x_in)
+
+      loss_r, (gm_r, gx_r) = _layer_vg(mod_remat, x)
+      loss_n, (gm_n, gx_n) = _layer_vg(mod_no_remat, x)
+      np.testing.assert_array_equal(np.array(loss_r), np.array(loss_n))
+      np.testing.assert_allclose(np.array(gx_r), np.array(gx_n), rtol=1e-6, atol=1e-6)
+      for pr, pn in zip(jax.tree_util.tree_leaves(gm_r), jax.tree_util.tree_leaves(gm_n)):
+        _assert_allclose_to_scale(pr, pn, rtol=1e-6, atol_scale=1e-6)
+      np.testing.assert_array_equal(
+          np.array(mod_remat(x, segment_ids=seg, remat_chunks=False)),
+          np.array(mod_no_remat(x, segment_ids=seg, remat_chunks=True)),
+      )
+
+  def test_decoder_and_mtp_remat_chunks_composition(self):
+    """Verifies `Qwen3_8Decoder` and `Qwen3_8MTPBlock` keep `remat_chunks` synced across `set_remat` transitions."""
+    rng = np.random.default_rng(4053)
+    b, emb_dim = 2, 64
+    toks = jnp.ones((b, 16), dtype=jnp.int32)
+    seg_d = jnp.concatenate([jnp.ones((b, 7), dtype=jnp.int32), jnp.full((b, 9), 2, dtype=jnp.int32)], axis=1)
+    cot_d = jnp.array(rng.standard_normal((b, 16, emb_dim), dtype=np.float32))
+
+    cfg = _create_mini_config(
+        num_layers=4, scan_layers=True, remat_policy="custom", tensors_on_device=["moe_routed_output"], dtype=jnp.float32
+    )
+    dec = modeling_qwen3_8_flash_next.Qwen3_8Decoder(cfg, rngs=nnx.Rngs(params=23))
+    for sub_name in ("gdn_0", "gdn_1", "gdn_2"):
+      self.assertFalse(getattr(dec.cycles, sub_name).linear_attn.remat_chunks)
+    pol_fn = jax.checkpoint_policies.save_and_offload_only_these_names(
+        names_which_can_be_saved=["moe_routed_output"],
+        names_which_can_be_offloaded=[],
+        offload_src="device",
+        offload_dst="pinned_host",
+    )
+    dec.set_remat(pol_fn)
+    for sub_name in ("gdn_0", "gdn_1", "gdn_2"):
+      self.assertTrue(getattr(dec.cycles, sub_name).linear_attn.remat_chunks)
+
+    loss_d, grads_d = nnx.jit(nnx.value_and_grad(lambda dm: jnp.sum(dm(toks, decoder_segment_ids=seg_d) * cot_d)))(dec)
+    self.assertTrue(bool(jnp.isfinite(loss_d)))
+    for leaf in jax.tree_util.tree_leaves(grads_d):
+      self.assertTrue(np.all(np.isfinite(np.array(leaf))))
+
+    dec.set_remat(None)
+    for sub_name in ("gdn_0", "gdn_1", "gdn_2"):
+      self.assertFalse(getattr(dec.cycles, sub_name).linear_attn.remat_chunks)
+    dec.set_remat(jax.checkpoint_policies.nothing_saveable)
+    for sub_name in ("gdn_0", "gdn_1", "gdn_2"):
+      self.assertTrue(getattr(dec.cycles, sub_name).linear_attn.remat_chunks)
+
+    dec_none = modeling_qwen3_8_flash_next.Qwen3_8Decoder(
+        _create_mini_config(num_layers=4, scan_layers=True, remat_policy="none", dtype=jnp.float32),
+        rngs=nnx.Rngs(params=23),
+    )
+    for sub_name in ("gdn_0", "gdn_1", "gdn_2"):
+      self.assertFalse(getattr(dec_none.cycles, sub_name).linear_attn.remat_chunks)
+
+    cfg_unscan = _create_mini_config(num_layers=4, scan_layers=False, remat_policy="full", dtype=jnp.float32)
+    dec_unscan = modeling_qwen3_8_flash_next.Qwen3_8Decoder(cfg_unscan, rngs=nnx.Rngs(params=23))
+    for idx in range(3):
+      self.assertFalse(getattr(dec_unscan, f"layers_{idx}").linear_attn.remat_chunks)
+    dec_unscan.set_remat(jax.checkpoint_policies.nothing_saveable)
+    for idx in range(3):
+      self.assertTrue(getattr(dec_unscan, f"layers_{idx}").linear_attn.remat_chunks)
+    dec_unscan.set_remat(None)
+    for idx in range(3):
+      self.assertFalse(getattr(dec_unscan, f"layers_{idx}").linear_attn.remat_chunks)
+
+    mtp = modeling_qwen3_8_flash_next.Qwen3_8MTPBlock(cfg_unscan, rngs=nnx.Rngs(params=29))
+    mtp.set_remat(jax.checkpoint_policies.nothing_saveable)
+    self.assertTrue(mtp.remat)
+    mtp.set_remat(None)
+    self.assertFalse(mtp.remat)
+
 
 # =================================================================================================
 # Qwen Sparse Attention and indexer

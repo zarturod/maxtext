@@ -365,8 +365,9 @@ def jax_chunk_gated_delta_rule(
     use_qk_l2norm_in_kernel: bool = True,
     chunk_inverse: str = "block_doubling",
     segment_ids: jax.Array | None = None,
+    remat_chunks: bool = True,
 ) -> tuple[jax.Array, jax.Array | None]:
-  """Chunked Gated DeltaNet forward pass in float32, resetting state across packed `segment_ids`."""
+  """Chunked Gated DeltaNet forward pass in float32 with per-chunk boundary-state remat and segment resets."""
   if chunk_inverse not in ("solve", "block_doubling"):
     raise ValueError(f"Expected chunk_inverse in ('solve', 'block_doubling'), got {chunk_inverse!r}.")
   if segment_ids is not None and segment_ids.shape != (query.shape[0], query.shape[1]):
@@ -401,86 +402,93 @@ def jax_chunk_gated_delta_rule(
 
   total_s = s + pad_size
   num_chunks = total_s // chunk_size
-  beta_c = jnp.expand_dims(beta.reshape(b, h, num_chunks, chunk_size), -1)
   query = (query * (1.0 / jnp.sqrt(d_k))).reshape(b, h_k, num_chunks, chunk_size, d_k)
   key = key.reshape(b, h_k, num_chunks, chunk_size, d_k)
-  v_beta = value.reshape(b, h, num_chunks, chunk_size, d_v) * beta_c
+  value = value.reshape(b, h, num_chunks, chunk_size, d_v)
+  beta = beta.reshape(b, h, num_chunks, chunk_size)
   g = g.reshape(b, h, num_chunks, chunk_size)
 
-  prec = jax.lax.Precision.HIGHEST
   if seg is None:
-    g_cumsum = jnp.cumsum(g, axis=-1)
-    g_diff = jnp.expand_dims(g_cumsum, -1) - jnp.expand_dims(g_cumsum, -2)
-    decay_mask = jnp.tril(jnp.exp(jnp.tril(g_diff)))
-    strict_decay = jnp.tril(decay_mask, k=-1)
     seg_scan: tuple[Any, Any, Any] = (None, None, None)
-    from_prev = None
   else:
     seg_group = jnp.cumsum(_compute_segment_resets(seg).astype(jnp.int32), axis=1)
     seg_c = seg.reshape(b, num_chunks, chunk_size)
     seg_group_c = seg_group.reshape(b, num_chunks, chunk_size)
-    tril_f32 = jnp.tril(jnp.ones((chunk_size, chunk_size), dtype=jnp.float32))
-    # Reset g cumsum per contiguous segment run (keeping trailing pad in the run so g==0 preserves end cumsum).
-    same_run_ij = seg_group_c[:, :, :, None] == seg_group_c[:, :, None, :]
-    g_cumsum = jnp.matmul(
-        jnp.expand_dims(g, -2),
-        jnp.swapaxes(jnp.where(same_run_ij, tril_f32, 0.0), -1, -2)[:, None, :, :, :],
-        precision=prec,
-    )[..., 0, :]
-    g_diff = jnp.expand_dims(g_cumsum, -1) - jnp.expand_dims(g_cumsum, -2)
     prev_chunk_group = jnp.concatenate([seg_group_c[:, :1, 0], seg_group_c[:, :-1, -1]], axis=1)
-    from_prev = ((seg_c != 0) & (seg_group_c == prev_chunk_group[:, :, None]))[:, None, :, :]
-    in_last = ((seg_c != 0) & (seg_group_c == seg_group_c[:, :, -1:]))[:, None, :, :]
-    keep_carry = (seg_group_c[:, :, -1] == prev_chunk_group)[:, None, :]
-    seg_scan = (jnp.moveaxis(from_prev, 2, 0), jnp.moveaxis(in_last, 2, 0), jnp.moveaxis(keep_carry, 2, 0))
-    tril_mask = tril_f32.astype(jnp.bool_)
-    strict_tril_mask = jnp.tril(tril_mask, k=-1)
-    same_seg_ij = (
-        (seg_c[:, None, :, :, None] != 0)
-        & (seg_c[:, None, :, None, :] != 0)
-        & (seg_group_c[:, None, :, :, None] == seg_group_c[:, None, :, None, :])
+    seg_scan = (
+        jnp.moveaxis(seg_c, 1, 0),
+        jnp.moveaxis(seg_group_c, 1, 0),
+        jnp.moveaxis(prev_chunk_group, 1, 0),
     )
-    causal_same = same_seg_ij & tril_mask
-    strict_same = same_seg_ij & strict_tril_mask
-    decay_mask = jnp.where(causal_same, jnp.exp(jnp.where(causal_same, g_diff, 0.0)), 0.0)
-    strict_decay = jnp.where(strict_same, decay_mask, 0.0)
-  kk = jnp.matmul(key, jnp.swapaxes(key, -1, -2), precision=prec)
-  if rep == 1:
-    k_beta = key * beta_c
-    s_mat = kk * beta_c * strict_decay
-  else:
-    beta_grp = beta_c.reshape(b, h_k, rep, num_chunks, chunk_size, 1)
-    k_beta = (key[:, :, None, :, :, :] * beta_grp).reshape(b, h, num_chunks, chunk_size, d_k)
-    s_mat = (kk[:, :, None, :, :, :] * beta_grp).reshape(b, h, num_chunks, chunk_size, chunk_size) * strict_decay
-  if from_prev is None:
-    k_beta_g = k_beta * jnp.expand_dims(jnp.exp(g_cumsum), -1)
-  else:
-    k_beta_g = jnp.where(
-        from_prev[..., None],
-        k_beta * jnp.expand_dims(jnp.exp(jnp.where(from_prev, g_cumsum, 0.0)), -1),
-        0.0,
-    )
-  rhs = jnp.concatenate([v_beta, k_beta_g], axis=-1)
-  if chunk_inverse == "block_doubling":
-    solved = jnp.matmul(_block_doubling_unit_lower_inverse(s_mat, chunk_size), rhs, precision=prec)
-  else:
-    i_plus_s = jnp.eye(chunk_size, dtype=jnp.float32) + s_mat
-    solved = jax.scipy.linalg.solve_triangular(i_plus_s, rhs, lower=True, unit_diagonal=True)
-  v_inv, k_cumdecay = jnp.split(solved, [d_v], axis=-1)
 
+  prec = jax.lax.Precision.HIGHEST
   init_state = _init_state((b, h, d_k, d_v), initial_state)
 
   def _chunk_step(carry, xs):
-    q_in, k_in, v_i, k_cd_i, dm_i, g_i, from_prev_i, in_last_i, keep_carry_i = xs
-    qk = jnp.matmul(q_in, jnp.swapaxes(k_in, -1, -2), precision=prec)
-    if rep > 1:
-      qk = jnp.broadcast_to(qk[:, :, None, :, :], (b, h_k, rep, chunk_size, chunk_size)).reshape(
+    q_in, k_in, v_raw_i, beta_i, g_raw_i, seg_c_i, seg_group_c_i, prev_group_i = xs
+    beta_ci = jnp.expand_dims(beta_i, -1)
+    v_beta_i = v_raw_i * beta_ci
+    if seg_c_i is None:
+      g_i = jnp.cumsum(g_raw_i, axis=-1)
+      g_diff_i = jnp.expand_dims(g_i, -1) - jnp.expand_dims(g_i, -2)
+      dm_i = jnp.tril(jnp.exp(jnp.tril(g_diff_i)))
+      strict_decay_i = jnp.tril(dm_i, k=-1)
+      from_prev_i = in_last_i = keep_carry_i = None
+    else:
+      tril_f32 = jnp.tril(jnp.ones((chunk_size, chunk_size), dtype=jnp.float32))
+      # Reset g cumsum per contiguous segment run (keeping trailing pad so g==0 preserves end cumsum).
+      same_run_ij = seg_group_c_i[:, :, None] == seg_group_c_i[:, None, :]
+      g_i = jnp.matmul(g_raw_i, jnp.swapaxes(jnp.where(same_run_ij, tril_f32, 0.0), -1, -2), precision=prec)
+      g_diff_i = jnp.expand_dims(g_i, -1) - jnp.expand_dims(g_i, -2)
+      from_prev_i = ((seg_c_i != 0) & (seg_group_c_i == prev_group_i[:, None]))[:, None, :]
+      in_last_i = ((seg_c_i != 0) & (seg_group_c_i == seg_group_c_i[:, -1:]))[:, None, :]
+      keep_carry_i = (seg_group_c_i[:, -1] == prev_group_i)[:, None]
+      tril_mask = tril_f32.astype(jnp.bool_)
+      strict_tril_mask = jnp.tril(tril_mask, k=-1)
+      same_seg_ij = (
+          (seg_c_i[:, None, :, None] != 0)
+          & (seg_c_i[:, None, None, :] != 0)
+          & (seg_group_c_i[:, None, :, None] == seg_group_c_i[:, None, None, :])
+      )
+      causal_same = same_seg_ij & tril_mask
+      strict_same = same_seg_ij & strict_tril_mask
+      dm_i = jnp.where(causal_same, jnp.exp(jnp.where(causal_same, g_diff_i, 0.0)), 0.0)
+      strict_decay_i = jnp.where(strict_same, dm_i, 0.0)
+
+    kk_i = jnp.matmul(k_in, jnp.swapaxes(k_in, -1, -2), precision=prec)
+    qk_i = jnp.matmul(q_in, jnp.swapaxes(k_in, -1, -2), precision=prec)
+    if rep == 1:
+      q_i, k_i = q_in, k_in
+      k_beta_i = k_in * beta_ci
+      s_mat_i = kk_i * beta_ci * strict_decay_i
+      qk = qk_i
+    else:
+      beta_grp_i = beta_ci.reshape(b, h_k, rep, chunk_size, 1)
+      k_beta_i = (k_in[:, :, None, :, :] * beta_grp_i).reshape(b, h, chunk_size, d_k)
+      s_mat_i = (kk_i[:, :, None, :, :] * beta_grp_i).reshape(b, h, chunk_size, chunk_size) * strict_decay_i
+      qk = jnp.broadcast_to(qk_i[:, :, None, :, :], (b, h_k, rep, chunk_size, chunk_size)).reshape(
           b, h, chunk_size, chunk_size
       )
       q_i = jnp.broadcast_to(q_in[:, :, None, :, :], (b, h_k, rep, chunk_size, d_k)).reshape(b, h, chunk_size, d_k)
       k_i = jnp.broadcast_to(k_in[:, :, None, :, :], (b, h_k, rep, chunk_size, d_k)).reshape(b, h, chunk_size, d_k)
+
+    if from_prev_i is None:
+      k_beta_g_i = k_beta_i * jnp.expand_dims(jnp.exp(g_i), -1)
     else:
-      q_i, k_i = q_in, k_in
+      k_beta_g_i = jnp.where(
+          from_prev_i[..., None],
+          k_beta_i * jnp.expand_dims(jnp.exp(jnp.where(from_prev_i, g_i, 0.0)), -1),
+          0.0,
+      )
+
+    rhs_i = jnp.concatenate([v_beta_i, k_beta_g_i], axis=-1)
+    if chunk_inverse == "block_doubling":
+      solved_i = jnp.matmul(_block_doubling_unit_lower_inverse(s_mat_i, chunk_size), rhs_i, precision=prec)
+    else:
+      i_plus_s_i = jnp.eye(chunk_size, dtype=jnp.float32) + s_mat_i
+      solved_i = jax.scipy.linalg.solve_triangular(i_plus_s_i, rhs_i, lower=True, unit_diagonal=True)
+    v_i, k_cd_i = jnp.split(solved_i, [d_v], axis=-1)
+
     v_new = v_i - jnp.matmul(k_cd_i, carry, precision=prec)
     if from_prev_i is None:
       q_g = q_i * jnp.expand_dims(jnp.exp(g_i), -1)
@@ -506,8 +514,9 @@ def jax_chunk_gated_delta_rule(
     core_out = attn_inter + jnp.matmul(qk * dm_i, v_new, precision=prec)
     return carry * decay_last + jnp.matmul(jnp.swapaxes(k_decay, -1, -2), v_new, precision=prec), core_out
 
-  xs = (*tuple(jnp.moveaxis(x, 2, 0) for x in (query, key, v_inv, k_cumdecay, decay_mask, g_cumsum)), *seg_scan)
-  final_state, core_chunks = jax.lax.scan(_chunk_step, init_state, xs)
+  xs = (*tuple(jnp.moveaxis(x, 2, 0) for x in (query, key, value, beta, g)), *seg_scan)
+  step_fn = jax.checkpoint(_chunk_step, prevent_cse=False) if remat_chunks else _chunk_step
+  final_state, core_chunks = jax.lax.scan(step_fn, init_state, xs)
   core_out = jnp.moveaxis(core_chunks, 0, 2).reshape(b, h, total_s, d_v)
   core_out = jnp.swapaxes(core_out[:, :, :s, :], 1, 2).astype(init_dtype)
   return core_out, (final_state if output_final_state else None)
@@ -609,12 +618,14 @@ class Qwen3_8GatedDeltaNet(nnx.Module):
       *,
       output_gate_activation: str,
       chunk_inverse: str = "block_doubling",
+      remat_chunks: bool = True,
       rngs: nnx.Rngs,
   ):
     sharding_obj = sharding or DefaultSharding()
     if chunk_inverse not in ("solve", "block_doubling"):
       raise ValueError(f"Expected chunk_inverse in ('solve', 'block_doubling'), got {chunk_inverse!r}.")
     self.emb_dim, self.chunk_size, self.chunk_inverse = emb_dim, chunk_size, chunk_inverse
+    self.remat_chunks = bool(remat_chunks)
     self.num_k_heads, self.num_v_heads = num_k_heads, num_v_heads
     if num_v_heads % num_k_heads != 0:
       raise ValueError(f"num_v_heads ({num_v_heads}) must be divisible by num_k_heads ({num_k_heads}).")
@@ -658,6 +669,7 @@ class Qwen3_8GatedDeltaNet(nnx.Module):
       initial_state: jax.Array | None = None,
       output_final_state: bool = False,
       segment_ids: jax.Array | None = None,
+      remat_chunks: bool | None = None,
   ) -> jax.Array | tuple[jax.Array, jax.Array | None]:
     b, s, _ = hidden_states.shape
     if segment_ids is not None and segment_ids.shape != (b, s):
@@ -718,6 +730,7 @@ class Qwen3_8GatedDeltaNet(nnx.Module):
           use_qk_l2norm_in_kernel=True,
           chunk_inverse=self.chunk_inverse,
           segment_ids=eff_seg,
+          remat_chunks=self.remat_chunks if remat_chunks is None else bool(remat_chunks),
       )
     core_normed = self.norm(core_attn_out, z).reshape(b, s, self.value_dim)
     out = checkpoint_name(self.out_proj(core_normed), "out_proj")
@@ -2002,6 +2015,7 @@ class Qwen3_8DecoderLayer(nnx.Module):
           conv_kernel_size=int(c.gdn_conv_kernel_dim),
           output_gate_activation=str(c.gdn_output_gate_activation),
           chunk_inverse=str(c.gdn_chunk_inverse),
+          remat_chunks=False,
       )
     else:
       self.self_attn = Qwen3_8SparseAttention(
@@ -2431,6 +2445,8 @@ class Qwen3_8MTPBlock(nnx.Module):
     """Updates the MTP block's activation checkpointing policy in place."""
     self.remat_policy = _coerce_remat_callable(remat)
     self.remat = self.remat_policy is not None
+    if self.layers_0.layer_type == "linear_attention":
+      self.layers_0.linear_attn.remat_chunks = self.remat
 
 
 # =================================================================================================
@@ -2709,9 +2725,17 @@ class Qwen3_8Decoder(nnx.Module):
     return (h_mixed, aux_list) if return_aux else h_mixed
 
   def set_remat(self, remat: Any) -> None:
-    """Updates the decoder's per-sublayer activation checkpointing policy in place."""
+    """Updates the decoder's per-sublayer and GDN intra-chunk activation checkpointing policy in place."""
     self.remat_policy = _coerce_remat_callable(remat)
     self.remat = self.remat_policy is not None
+    if self.scan_layers:
+      for sub_name in ("gdn_0", "gdn_1", "gdn_2"):
+        getattr(self.cycles, sub_name).linear_attn.remat_chunks = self.remat
+    else:
+      for i in range(self.num_layers):
+        layer = getattr(self, f"layers_{i}")
+        if layer.layer_type == "linear_attention":
+          layer.linear_attn.remat_chunks = self.remat
 
 
 class Qwen3_8FlashNextModel(nnx.Module):

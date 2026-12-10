@@ -363,20 +363,24 @@ def _write_files(root, files):
     (root / relative).write_text(content, encoding="utf-8")
 
 
-def _make_pr_repo(tmp_path, base, change):
-  """Return a checkout like CI's: ``origin/main`` has the ``base`` files, and HEAD is one commit that writes ``change``."""
+def _make_pr_repo(tmp_path, base, change, base_message="base", change_message="change", merge_commit=False):
+  """Return a checkout like CI's: ``origin/main`` has the ``base`` files, and HEAD has ``change``."""
   repo, origin = tmp_path / "repo", tmp_path / "origin.git"
   _git(tmp_path, "init", "-q", "--bare", str(origin))
   _git(tmp_path, "init", "-q", "-b", "main", str(repo))
   _git(repo, "remote", "add", "origin", str(origin))
   _write_files(repo, base)
   _git(repo, "add", "-A")
-  _git(repo, "commit", "-q", "-m", "base")
+  _git(repo, "commit", "-q", "-m", base_message)
   _git(repo, "push", "-q", "origin", "main")
   _git(repo, "checkout", "-q", "-b", "feature")
   _write_files(repo, change)
   _git(repo, "add", "-A")
-  _git(repo, "commit", "-q", "-m", "change")
+  _git(repo, "commit", "-q", "-m", change_message)
+  if merge_commit:
+    # Mimic GitHub Actions `refs/pull/N/merge`: HEAD^1 is base, HEAD^2 is the PR commit.
+    _git(repo, "checkout", "-q", "--detach", "origin/main")
+    _git(repo, "merge", "-q", "--no-ff", "-m", "Merge feature into main", "feature")
   return repo
 
 
@@ -476,9 +480,19 @@ def _run_analyze_script(
     gh_events=None,
     gh_rc=0,
     expect_rc=0,
+    base_message="base",
+    change_message="change",
+    merge_commit=False,
 ):
   """Run analyze_code_changes.sh on a PR, with a fake ``python3`` as the detector and optional fake ``gh``."""
-  repo = _make_pr_repo(tmp_path, {"README.md": "base\n"}, change or {"README.md": "changed\n"})
+  repo = _make_pr_repo(
+      tmp_path,
+      {"README.md": "base\n"},
+      change or {"README.md": "changed\n"},
+      base_message=base_message,
+      change_message=change_message,
+      merge_commit=merge_commit,
+  )
   fake = tmp_path / "bin" / "python3"
   fake.parent.mkdir()
   (tmp_path / "stdout").write_text(detector_stdout, encoding="utf-8")
@@ -487,7 +501,8 @@ def _run_analyze_script(
   )
   fake.chmod(0o755)
   if gh_pr is not None or gh_rc != 0:
-    (tmp_path / "pr.json").write_text(json.dumps(gh_pr or {}), encoding="utf-8")
+    pr_payload = {"state": "open", **gh_pr} if gh_pr is not None else {}
+    (tmp_path / "pr.json").write_text(json.dumps(pr_payload), encoding="utf-8")
     (tmp_path / "events.json").write_text(json.dumps(gh_events or []), encoding="utf-8")
     fake_gh = fake.parent / "gh"
     fake_gh.write_text(
@@ -511,7 +526,13 @@ def _run_analyze_script(
   output.touch()
   # Drop the values that the CI job running these tests has for the variables that the script reads.
   read_by_script = ("PR_NUMBER", "GITHUB_REPOSITORY", "FORCE_ALL_TESTS", "RUN_TPU7X", "EVENT_ACTION", "IS_DRAFT")
-  extra_vars = ("HAS_SKIP_CI_TESTS_LABEL", "HAS_PULL_READY_LABEL", "IS_COPYBARA_PR", "GITHUB_RUN_ATTEMPT")
+  extra_vars = (
+      "HAS_SKIP_CI_TESTS_LABEL",
+      "HAS_PULL_READY_LABEL",
+      "HAS_RUN_HEAVY_TESTS_TAG",
+      "IS_COPYBARA_PR",
+      "GITHUB_RUN_ATTEMPT",
+  )
   run_env = {k: v for k, v in os.environ.items() if k not in read_by_script + extra_vars}
   run_env.update(
       PATH=f"{fake.parent}{os.pathsep}{os.environ['PATH']}",
@@ -573,10 +594,10 @@ def test_analyze_code_changes_run_tpu7x_selects_every_flavor_and_waits_for_skip_
 
 
 def test_analyze_code_changes_live_pr_metadata_overrides_stale_env_and_fails_closed(tmp_path):
-  """Re-runs reuse the original webhook payload, so live PR draft/labels must win and API failures must fail closed."""
-  ok_dir, fail_dir = tmp_path / "ok", tmp_path / "fail"
-  ok_dir.mkdir()
-  fail_dir.mkdir()
+  """Re-runs reuse the original webhook payload, so live PR draft/labels must win and API/schema errors fail closed."""
+  ok_dir, fail_dir, bad_json_dir = tmp_path / "ok", tmp_path / "fail", tmp_path / "bad_json"
+  for d in (ok_dir, fail_dir, bad_json_dir):
+    d.mkdir()
   pr_env = {"GITHUB_REPOSITORY": "AI-Hypercomputer/maxtext", "PR_NUMBER": "42", "IS_DRAFT": "true"}
   writes, _ = _run_analyze_script(
       ok_dir,
@@ -590,30 +611,45 @@ def test_analyze_code_changes_live_pr_metadata_overrides_stale_env_and_fails_clo
   failed_writes, _ = _run_analyze_script(fail_dir, env=pr_env, gh_rc=1, expect_rc=1)
   assert "run_heavy_tests" not in failed_writes and "heavy_tests_gated" not in failed_writes
 
+  # Partial/malformed API JSON must fail closed, including payloads with valid `labels` missing `draft` or `state`.
+  for name, payload in (
+      ("error", {"state": None, "message": "API rate limit exceeded"}),
+      ("missing_state", {"draft": False, "labels": [], "state": None}),
+      ("missing_draft", {"labels": []}),
+  ):
+    case_dir = bad_json_dir / name
+    case_dir.mkdir()
+    bad_writes, _ = _run_analyze_script(case_dir, env=pr_env, gh_pr=payload, expect_rc=1)
+    assert "run_heavy_tests" not in bad_writes and "heavy_tests_gated" not in bad_writes
+
 
 @pytest.mark.parametrize(
-    "attempt, copybara, labels, events, run_heavy, gated",
+    "attempt, copybara, labels, body, events, run_heavy, gated",
     [
-        pytest.param("1", "false", [], [], "false", "true", id="new-pr-before-labeler"),
-        pytest.param("2", "false", [{"name": "run-tpu7x"}], [], "false", "true", id="initial-label-race-attempt-2"),
-        pytest.param("1", "true", [], [], "true", "false", id="copybara-exempt"),
-        pytest.param("1", "false", [{"name": "pull ready"}], [], "true", "false", id="fork-approved-after-pull-ready"),
+        pytest.param("1", "false", [], "", [], "false", "true", id="new-pr-before-labeler"),
+        pytest.param("2", "false", [{"name": "run-tpu7x"}], "", [], "false", "true", id="initial-label-race-attempt-2"),
+        pytest.param("1", "true", [], "", [], "false", "true", id="copybara-gated-by-default"),
+        pytest.param("1", "true", [], "[run-heavy-tests]", [], "true", "false", id="copybara-opened-with-tag"),
+        pytest.param(
+            "1", "false", [{"name": "pull ready"}], "", [], "true", "false", id="fork-approved-after-pull-ready"
+        ),
         pytest.param(
             "1",
             "false",
             [],
+            "",
             [{"id": 9, "event": "unlabeled", "label": {"name": "skip-ci-tests"}}],
             "true",
             "false",
             id="unlabeled-skip-ci-tests",
         ),
-        pytest.param("2", "false", [{"name": "skip-ci-tests"}], [], "false", "true", id="rerun-with-skip-present"),
+        pytest.param("2", "false", [{"name": "skip-ci-tests"}], "", [], "false", "true", id="rerun-with-skip-present"),
     ],
 )
 def test_analyze_code_changes_opened_gates_until_skip_label_removed(
-    tmp_path, attempt, copybara, labels, events, run_heavy, gated
+    tmp_path, attempt, copybara, labels, body, events, run_heavy, gated
 ):
-  """Rule 4 gates `opened` until `skip-ci-tests` has been removed or `pull ready` added, regardless of attempt number."""
+  """Rule 5 gates contributor `opened` until `skip-ci-tests` is removed; Copybara `opened` honors `[run-heavy-tests]`."""
   writes, _ = _run_analyze_script(
       tmp_path,
       env={
@@ -623,11 +659,268 @@ def test_analyze_code_changes_opened_gates_until_skip_label_removed(
           "GITHUB_RUN_ATTEMPT": attempt,
           "IS_COPYBARA_PR": copybara,
       },
-      gh_pr={"draft": False, "labels": labels},
+      gh_pr={"draft": False, "labels": labels, "body": body},
       gh_events=events,
       change={"src/maxtext/train.py": "# changed\n"},
   )
   assert writes["run_heavy_tests"] == run_heavy and writes["heavy_tests_gated"] == gated
+
+
+@pytest.mark.parametrize(
+    "copybara, gh_pr, change, base_msg, change_msg, merge_commit, run_heavy, gated, msg_substr",
+    [
+        pytest.param(
+            "true",
+            {"draft": False, "labels": [], "title": "Internal CL", "body": "Details\n[run-heavy-tests]\n"},
+            {"src/maxtext/train.py": "# changed\n"},
+            "base",
+            "Internal CL",
+            True,
+            "true",
+            "false",
+            "",
+            id="copybara-opt-in-body",
+        ),
+        pytest.param(
+            "true",
+            {"draft": False, "labels": [], "title": "[RUN-HEAVY-TESTS] Internal CL", "body": ""},
+            {"src/maxtext/train.py": "# changed\n"},
+            "base",
+            "Internal CL",
+            True,
+            "true",
+            "false",
+            "",
+            id="copybara-opt-in-title-case-insensitive",
+        ),
+        pytest.param(
+            "true",
+            {"draft": False, "labels": [], "title": "Internal CL", "body": ""},
+            {"src/maxtext/train.py": "# changed\n"},
+            "base",
+            "Internal CL\n\n[run-heavy-tests]\nPiperOrigin-RevId: 123",
+            True,
+            "true",
+            "false",
+            "",
+            id="copybara-opt-in-commit-merge-ref",
+        ),
+        pytest.param(
+            "true",
+            {"draft": False, "labels": [], "title": "Internal CL", "body": ""},
+            {"src/maxtext/train.py": "# changed\n"},
+            "base",
+            "Internal CL\n\n[run-heavy-tests]",
+            False,
+            "true",
+            "false",
+            "",
+            id="copybara-opt-in-commit-non-merge",
+        ),
+        pytest.param(
+            "true",
+            {"draft": False, "labels": [], "title": "Internal CL", "body": ""},
+            {"src/maxtext/train.py": "# changed\n"},
+            "Previous base commit [run-heavy-tests]",
+            "Unrelated CL",
+            True,
+            "false",
+            "true",
+            "[run-heavy-tests]",
+            id="copybara-ignores-tag-on-base-merge-ref",
+        ),
+        pytest.param(
+            "true",
+            {"draft": False, "labels": [], "title": "Internal CL", "body": ""},
+            {"src/maxtext/train.py": "# changed\n"},
+            "Previous base commit [run-heavy-tests]",
+            "Unrelated CL",
+            False,
+            "false",
+            "true",
+            "[run-heavy-tests]",
+            id="copybara-ignores-tag-on-base-non-merge",
+        ),
+        pytest.param(
+            "true",
+            {"draft": False, "labels": [{"name": "scheduled-only"}], "title": "Internal CL", "body": ""},
+            {"src/maxtext/train.py": "# changed\n"},
+            "base",
+            "Internal CL",
+            True,
+            "true",
+            "false",
+            "",
+            id="copybara-scheduled-only-runs-heavy",
+        ),
+        pytest.param(
+            "true",
+            {"draft": False, "labels": [{"name": "skip-ci-tests"}], "title": "CL", "body": "[run-heavy-tests]"},
+            {"src/maxtext/train.py": "# changed\n"},
+            "base",
+            "CL [run-heavy-tests]",
+            True,
+            "false",
+            "true",
+            "skip-ci-tests",
+            id="copybara-manual-skip-label-overrides-tag",
+        ),
+        pytest.param(
+            "true",
+            {"draft": True, "labels": [], "title": "Draft CL", "body": ""},
+            {"src/maxtext/train.py": "# changed\n"},
+            "base",
+            "Draft CL",
+            True,
+            "false",
+            "true",
+            "[run-heavy-tests]",
+            id="copybara-draft-without-tag",
+        ),
+        pytest.param(
+            "true",
+            {"draft": True, "labels": [], "title": "Draft CL", "body": "[run-heavy-tests]"},
+            {"src/maxtext/train.py": "# changed\n"},
+            "base",
+            "Draft CL [run-heavy-tests]",
+            True,
+            "false",
+            "true",
+            "Ready for review",
+            id="copybara-draft-with-tag-still-gated",
+        ),
+        pytest.param(
+            "true",
+            {"draft": True, "labels": [{"name": "skip-ci-tests"}], "title": "Draft CL", "body": "[run-heavy-tests]"},
+            {"src/maxtext/train.py": "# changed\n"},
+            "base",
+            "Draft CL [run-heavy-tests]",
+            True,
+            "false",
+            "true",
+            "skip-ci-tests",
+            id="copybara-draft-with-skip-label",
+        ),
+        pytest.param(
+            "true",
+            {"draft": False, "labels": [], "title": "Docs CL", "body": ""},
+            {"README.md": "docs only\n"},
+            "base",
+            "Docs CL",
+            True,
+            "false",
+            "false",
+            "",
+            id="copybara-docs-only-not-gated",
+        ),
+        pytest.param(
+            "false",
+            {
+                "draft": False,
+                "labels": [{"name": "skip-ci-tests"}],
+                "title": "[run-heavy-tests]",
+                "body": "[run-heavy-tests]",
+            },
+            {"src/maxtext/train.py": "# changed\n"},
+            "base",
+            "[run-heavy-tests]",
+            True,
+            "false",
+            "true",
+            "skip-ci-tests",
+            id="human-pr-cannot-bypass-skip-label-with-tag",
+        ),
+    ],
+)
+def test_analyze_code_changes_copybara_heavy_tests_opt_in(
+    tmp_path, copybara, gh_pr, change, base_msg, change_msg, merge_commit, run_heavy, gated, msg_substr
+):
+  """Copybara PRs gate heavy tests until `[run-heavy-tests]` or `scheduled-only`, without bypassing `skip-ci-tests`."""
+  writes, _ = _run_analyze_script(
+      tmp_path,
+      env={
+          "GITHUB_REPOSITORY": "AI-Hypercomputer/maxtext",
+          "PR_NUMBER": "42",
+          "EVENT_ACTION": "synchronize",
+          "IS_COPYBARA_PR": copybara,
+      },
+      gh_pr=gh_pr,
+      change=change,
+      base_message=base_msg,
+      change_message=change_msg,
+      merge_commit=merge_commit,
+  )
+  assert writes["copybara_pr_closed_state"] == ""
+  assert writes["run_heavy_tests"] == run_heavy
+  assert writes["heavy_tests_gated"] == gated
+  if msg_substr:
+    assert msg_substr in writes["heavy_tests_gate_message"]
+    if copybara == "true":
+      assert "pull ready" not in writes["heavy_tests_gate_message"]
+  else:
+    assert writes["heavy_tests_gate_message"] == ""
+
+
+@pytest.mark.parametrize(
+    "copybara, gh_pr, expect_closed_state, expect_run_tests",
+    [
+        pytest.param(
+            "true",
+            {
+                "draft": False,
+                "state": "closed",
+                "merged": True,
+                "labels": [{"name": "scheduled-only"}],
+                "title": "Submitted CL",
+                "body": "[run-heavy-tests]",
+            },
+            "merged",
+            "false",
+            id="copybara-merged-skips-all",
+        ),
+        pytest.param(
+            "true",
+            {"draft": False, "state": "closed", "merged": False, "labels": [], "body": "[run-heavy-tests]"},
+            "closed",
+            "false",
+            id="copybara-closed-skips-all",
+        ),
+        pytest.param(
+            "false",
+            {"draft": False, "state": "closed", "merged": True, "labels": []},
+            "",
+            "true",
+            id="human-merged-not-skipped",
+        ),
+    ],
+)
+def test_analyze_code_changes_skips_tests_for_merged_or_closed_copybara_pr(
+    tmp_path, copybara, gh_pr, expect_closed_state, expect_run_tests
+):
+  """Merged or closed Copybara PRs short-circuit all test and notebook jobs before diff/detector work."""
+  writes, calls = _run_analyze_script(
+      tmp_path,
+      env={
+          "GITHUB_REPOSITORY": "AI-Hypercomputer/maxtext",
+          "PR_NUMBER": "42",
+          "EVENT_ACTION": "synchronize",
+          "IS_COPYBARA_PR": copybara,
+      },
+      gh_pr=gh_pr,
+      change={"src/maxtext/train.py": "# changed\n"},
+      change_message="Submitted CL [run-heavy-tests]",
+      merge_commit=True,
+  )
+  assert writes["copybara_pr_closed_state"] == expect_closed_state
+  assert writes["run_tests"] == expect_run_tests
+  if expect_closed_state:
+    assert writes["run_notebooks"] == "false"
+    assert writes["run_tpu7x_tests"] == "false"
+    assert writes["run_heavy_tests"] == "false"
+    assert writes["heavy_tests_gated"] == "false"
+    assert not calls
+  else:
+    assert writes["run_heavy_tests"] == "true" and writes["heavy_tests_gated"] == "false"
 
 
 def test_precomputed_changed_tests_file_avoids_git_diff(tmp_path, monkeypatch, capsys):

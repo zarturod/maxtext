@@ -17,8 +17,9 @@
 # this one, which runs all tests (on PRs from forks, a maintainer adds "pull ready"). Removing
 # `skip-ci-tests` runs them sooner.
 # A label added with GITHUB_TOKEN starts no new CI run.
-# PRs that Copybara exports (copybara-service[bot]) don't get it: Copybara merges them itself without
-# approvals here, so they would never get "pull ready" and never run the heavy tests.
+# PRs that Copybara exports (copybara-service[bot]) don't get this label: analyze_code_changes.sh
+# gates their heavy TPU/GPU suites by default until `[run-heavy-tests]` appears in the CL
+# description or commit message (or `scheduled-only` is added), and skips test jobs once merged.
 
 name: Add skip-ci-tests Label
 
